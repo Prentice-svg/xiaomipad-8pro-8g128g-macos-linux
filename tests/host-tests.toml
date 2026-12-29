@@ -2469,3 +2469,7 @@ run = """python3 tests/installer/test_tablet.py
 python3 tests/installer/test_setup_server.py
 python3 tests/installer/test_bootstrap.py
 python3 tests/installer/test_installer_image.py"""
+[[test]]
+name = "software-aes"
+paths = ["drivers/common/crypto/", "tests/crypto/"]
+run = "python3 tests/crypto/test_software_aes.py"
