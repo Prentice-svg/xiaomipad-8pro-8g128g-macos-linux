@@ -51,6 +51,7 @@ typedef struct {
     const char *library;
     UABoolGetFn isEnabled;
     UAVirtualKeyboardSetFn setEnabled;
+    UABoolGetFn isRunning;
     UABoolGetFn switchControlEnabled;
     UABoolGetFn outsideLoginWindow;
     char error[160];
@@ -110,11 +111,13 @@ static bool loadUaBackend(void) {
         if (!handle) continue;
         UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
         UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
+        UABoolGetFn isRun = (UABoolGetFn)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
         if (!isEn || !setEn) continue;
         gUa.ready = true;
         gUa.library = kLibs[i];
         gUa.isEnabled = isEn;
         gUa.setEnabled = setEn;
+        gUa.isRunning = isRun;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
         gUa.outsideLoginWindow = (UABoolGetFn)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
         return true;
@@ -299,6 +302,7 @@ static bool isSessionLockedOrLoginWindow(void) {
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
     const bool enabled = gUa.isEnabled() != false;
+    const bool running = gUa.isRunning ? (gUa.isRunning() != false) : enabled;
     const bool switchControl = gUa.switchControlEnabled ? (gUa.switchControlEnabled() != false) : false;
 
     // When EldenKeyboard is installed and the desktop is unlocked, yield desktop typing to EldenKeyboard
@@ -306,19 +310,21 @@ static void reconcile(const char *trigger) {
     // loginwindow's shield (layer 2004), so fall through to Apple's Assistive Control keyboard for password entry.
     if (gEldenInstalled && !gScreenLocked) {
         gPolicy.initialized = false;
-        if (enabled && !switchControl) {
+        if ((enabled || running) && !switchControl) {
             gUa.setEnabled(false, false, true, false);
             const bool after = gUa.isEnabled() != false;
-            note("trigger=%s cover=%d ext=%u -> HIDE (elden-desktop) enabled=%d->%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0, after ? 1 : 0);
+            const bool afterRun = gUa.isRunning ? (gUa.isRunning() != false) : after;
+            note("trigger=%s cover=%d ext=%u -> HIDE (elden-desktop) enabled=%d->%d running=%d->%d",
+                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0, after ? 1 : 0,
+                 running ? 1 : 0, afterRun ? 1 : 0);
         } else if (strcmp(trigger, "startup") == 0 || strcmp(trigger, "screen-unlocked") == 0) {
-            note("trigger=%s cover=%d ext=%u -> NONE (elden-desktop) enabled=%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0);
+            note("trigger=%s cover=%d ext=%u -> NONE (elden-desktop) enabled=%d running=%d",
+                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0, running ? 1 : 0);
         }
         return;
     }
 
-    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, switchControl);
+    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled && running, switchControl);
 
     if (d.action == PIANO_OSK_SHOW) {
         gUa.setEnabled(true, false, true, false);

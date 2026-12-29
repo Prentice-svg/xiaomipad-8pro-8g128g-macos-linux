@@ -1773,6 +1773,7 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(lock);
         }
+        bool woke = false;
         if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
             const bool sleepWantLoop = runtime.sleepHandover;
             uint64_t deadline;
@@ -1814,6 +1815,7 @@ static void worker(void *, wait_result_t) {
                 // command timestamps by the suspended interval so neither UCSI nor
                 // battery queries falsely time out or quarantine across sleep.
                 uint64_t slept = wokeAt - sleepStart;
+                woke = slept > 0;
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
                 session.model.wake();
@@ -1844,6 +1846,7 @@ static void worker(void *, wait_result_t) {
         }
         runtime.wake = false;
         IOLockUnlock(lock);
+        if (woke) pianopower::wake();
         if (dropped) number("DroppedMessages", dropped);
     }
 }

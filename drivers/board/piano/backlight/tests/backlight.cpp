@@ -21,6 +21,8 @@ struct FakeKtz8866 {
             regs[i][0x09] = 0x99;  // LCD bias sentinel
         }
     }
+    unsigned finishes = 0;
+    void finishBurst() { ++finishes; }
     bool read(unsigned i, uint8_t reg, uint8_t &val) {
         if (i >= 2 || reg >= 0x16) return false;
         val = regs[i][reg];

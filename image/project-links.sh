@@ -150,6 +150,23 @@ user=$(/usr/bin/dscl . -search /Users UniqueID 501 2>/dev/null | /usr/bin/sed -n
 [ -n "$user" ] && /usr/bin/dscl . -read "/Users/$user" AuthenticationAuthority 2>/dev/null | /usr/bin/grep -qF "$mark" &&
     /usr/bin/dscl . -delete "/Users/$user" AuthenticationAuthority "$mark" &&
     echo 'project-links: the account from the installation can have a SecureToken'
+# On automatic login PerfPowerServices starts before loginwindow unlocks the keybag and stays in lite mode
+# without opening CurrentPowerlog.PLSQL. Wait for console login in the background and restart it once if needed.
+(
+    for _ in $(/usr/bin/seq 1 60); do
+        /usr/bin/who 2>/dev/null | /usr/bin/grep -q " console" && break
+        /bin/sleep 2
+    done
+    for _ in 1 2 3; do
+        /bin/sleep 3
+        pid=$(/usr/bin/pgrep -x PerfPowerServices 2>/dev/null | /usr/bin/head -n 1)
+        if [ -n "$pid" ] && /usr/sbin/lsof -p "$pid" 2>/dev/null | /usr/bin/grep -q "CurrentPowerlog.PLSQL"; then
+            exit 0
+        fi
+        [ -n "$pid" ] && /bin/kill "$pid" 2>/dev/null
+        /bin/sleep 5
+    done
+) >/dev/null 2>&1 &
 # macOS clears managed preferences on boot. Install only after initial setup.
 # 26C62 ships /usr/bin/ruby and Ruby.framework 2.6 with Fiddle. Install
 # before setting uchg since Darwin can reject renaming an immutable file.
