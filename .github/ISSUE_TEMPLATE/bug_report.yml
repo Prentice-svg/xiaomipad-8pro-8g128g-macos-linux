@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: 问题报告 / Bug Report
+description: 报告系统安装、硬件驱动、性能功耗或应用兼容故障 / Report defects in installation, drivers, performance, power, or app compatibility
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请检索现有 [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) 避免重复报告。日志采集方法见 [FAQ：怎么取日志](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.md#怎么取日志)；安全漏洞请勿公开提交，请通过 [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.md) 私密渠道报告。
+        Please search existing [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) before filing. See [FAQ: How to collect logs](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.en.md#how-to-collect-logs) for diagnostics; report security vulnerabilities privately per [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.en.md).
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 受影响子系统 / Affected Subsystem
+      options:
+        - 启动菜单与安装器 / Boot Manager & Installer
+        - 显示、GPU 与桌面合成 / Display, GPU & Compositor
+        - 性能、调度与温控 / Performance, Scheduler & Thermal
+        - 电池、快充与待机睡眠 / Battery, Charging & Standby
+        - 触控屏、键盘盖与手写笔 / Touchscreen, Keyboard Cover & Stylus
+        - Wi-Fi 与蓝牙 / Wi-Fi & Bluetooth
+        - 音频播放与麦克风 / Audio & Microphone
+        - USB-C 外设与外接显示 / USB-C Peripherals & External Display
+        - 视频编解码与相机 / Video Codec & Camera
+        - 存储、APFS 与系统服务 / Storage, APFS & System Services
+        - 第三方应用兼容性 / Third-Party App Compatibility
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 系统版本与构建提交 / Release & Commit SHA
+      description: 分开填写已装项目版本、安装器版本、macOS 构建号和提交。缺项请说明 / Separate the installed project version, installer version, macOS build and commit. Explain unavailable values.
+      placeholder: installed X.Y.Z, installer A.B.C, macOS <build>, commit <12-char-sha>
+    validations:
+      required: true
+  - type: input
+    id: route
+    attributes:
+      label: 操作路径与构建来源 / Operation and build source
+      description: 平板新装、重装、同构建更新或刷新安装器，主机预览、更新或恢复。注明公开预编译或源码构建，以及无密钥版能否复现 / Specify tablet install, reinstall, same-build update or installer refresh, or host preview, update or recovery. Include prebuilt or source and whether a public keyless build reproduces it.
+    validations:
+      required: true
+  - type: input
+    id: stage
+    attributes:
+      label: 故障阶段与脱敏错误码 / Failed stage and sanitized code
+      description: 如涉及暂存更新，请注明目标版本。固件只报代次状态（完整、缺失或未知），不附文件 / Include any staged target version. Report firmware generation status only (complete, missing or unknown). Omit files.
+  - type: input
+    id: hardware
+    attributes:
+      label: 硬件规格与外设环境 / Hardware SKU & Peripherals
+      description: 具体型号（如 piano）、内存/存储容量，以及复现时连接的充电器/扩展坞/蓝牙外设 / Model, RAM/storage SKU, and attached charger, dock, or peripheral
+      placeholder: piano, 16 GB / 512 GB; Xiaomi USB-C charger
+    validations:
+      required: true
+  - type: dropdown
+    id: layout
+    attributes:
+      label: 分区与启动形态 / Partition & Boot Layout
+      description: 主机可规划四种布局。平板新装仅支持两种含 Android 的布局，Linux 空间只预留 / The host can plan four layouts. Tablet clean install offers the two Android layouts and reserves empty space for Linux if selected.
+      options:
+        - 单系统 macOS（macos）/ macOS only (macos)
+        - Android + macOS 双系统（android-macos）/ Dual boot (android-macos)
+        - Linux + macOS 双系统（linux-macos）/ Dual boot (linux-macos)
+        - Android + Linux 预留空间 + macOS / Android + reserved Linux space + macOS (android-linux-macos)
+        - 临时镜像启动（fastboot boot）/ Temporary RAM boot (fastboot boot)
+        - 未知或不适用 / Unknown or inapplicable
+    validations:
+      required: true
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: 复现频率与回归属性 / Reproducibility & Regression
+      options:
+        - 100% 必现（此前版本未测或同样存在）/ Always reproducible (not a known regression)
+        - 版本回归（旧版本正常，升级后必现/高频出现）/ Regression from an earlier release
+        - 条件触发或偶发（需特定负载、时长或外设时序）/ Intermittent or load/timing-dependent
+        - 仅安装或升级阶段触发 / Occurs only during install or update
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 故障现象与实测指标 / Observed Behavior & Metrics
+      description: 客观描述实际发生的异常现象、报错信息、量化读数（如帧率、CPU 占用、功率、温度）及若属回归的上一正常版本号 / Concrete symptom, error messages, measured metrics, and last working version if a regression
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 / Expected Behavior
+      description: 对照真 Mac 或同机 Ubuntu/原厂系统应有的正常行为 / Expected behavior compared to a real Mac or same-device Ubuntu/stock OS
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最小复现步骤 / Minimal Reproduction Steps
+      placeholder: |
+        1. 启动进入桌面，连接 ... / Start the desktop and connect ...
+        2. 执行操作 ... / Perform ...
+        3. 观察到 ... / Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断日志与遥测输出 / Diagnostic Logs & Telemetry
+      description: |
+        仅提供脱敏片段和错误码。若无日志，说明阶段和原因。禁止提交完整日志、诊断归档、原厂固件、校准、备份、密钥、MiPPS 头文件或含密钥产物。私有构建只说明与公开无密钥版的行为差异。
+        Give minimal redacted lines and codes or the failed stage and reason. Exclude full logs, diagnostic archives, stock firmware, calibration, backups, keys, MiPPS headers and keyed products. For private builds, describe only how behavior differs from public keyless builds.
+        GPU · `ioreg -r -c AGXAccelerator -l | grep -E 'MetalPlugin(Name|ClassName)|gpu-core-count'`
+        充电 / Charging · `ioreg -rc PianoPower -w0` (select relevant fields only)
+        安装 / Installer · 失败操作和错误码，去除标识符和路径 / Failed operation and code, omitting identifiers and paths.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私脱敏与合规确认 / Sanitization & Compliance
+      options:
+        - label: 已移除序列号、地址、Wi-Fi 名称、身份、账户、凭据和路径，未附 Apple 文件 / I removed serials, addresses, SSIDs, identities, accounts, credentials and paths and attached no Apple files
+          required: true

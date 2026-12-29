@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:35:02 +0800
+Subject: [PATCH] vm: guard image slides and align the Rosetta span
+
+Use the map's own page shift for executable and loader slides. Keep
+piano's guards for a slide window with fewer than two slots, and round
+the 64-bit Rosetta span to the map page before placing it below the
+shared cache. The map itself supplies placement and dyld alignment.
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -845,17 +845,27 @@ load_machfile(
+ 	 * Compute a random offset for ASLR, and an independent random offset for dyld.
+ 	 */
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		uint64_t max_aslr_slots = vm_map_get_max_aslr_slide_pages(map);
++		uint64_t max_dyld_slots = vm_map_get_max_loader_aslr_slide_pages(map);
++
+ 		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
+ 		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
+ 
+ 		aslr_page_offset = random();
+-		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
+-		aslr_page_offset <<= vm_map_page_shift(map);
++		if (max_aslr_slots > 1) {
++			aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
++			aslr_page_offset <<= vm_map_page_shift(map);
++		} else {
++			aslr_page_offset = 0;
++		}
+ 
+ 		dyld_aslr_page_offset = random();
+-		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+-		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		if (max_dyld_slots > 1) {
++			dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
++			dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		} else {
++			dyld_aslr_page_offset = 0;
++		}
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+@@ -3654,9 +3664,15 @@ load_rosetta(
+ 	}
+ 
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		uint64_t max_loader_slots = vm_map_get_max_loader_aslr_slide_pages(map);
++
+ 		slide = random();
+-		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		slide <<= vm_map_page_shift(map);
++		if (max_loader_slots > 1) {
++			slide = (slide % (max_loader_slots - 1)) + 1;
++			slide <<= vm_map_page_shift(map);
++		} else {
++			slide = 0;
++		}
+ 	}
+ 
+ 	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
+@@ -3664,6 +3680,11 @@ load_rosetta(
+ 	}
+ 
+ 	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
++#if defined(__arm64__) && !__ARM_16K_PG__
++	if (myresult->is_64bit_addr) {
++		rosetta_size = vm_map_round_page(rosetta_size, vm_map_page_mask(map));
++	}
++#endif
+ 	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
+ 
+ 	*myresult = load_result_null;

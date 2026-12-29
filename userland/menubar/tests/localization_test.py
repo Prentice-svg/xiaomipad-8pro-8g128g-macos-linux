@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Contract of both string tables, including conditional and macro lookups."""
+from pathlib import Path
+import re
+import plistlib
+import tempfile
+from fixture_bundle import stage
+import unittest
+
+MENU = Path(__file__).resolve().parents[1]
+ENTRY = re.compile(r'^"([^"]+)"\s*=\s*"((?:\\.|[^"\\])*)";$')
+CALL = re.compile(r'\b(?:LPop|L|NSLocalizedString(?:FromTable|WithDefaultValue)?)\s*\(')
+LITERAL = re.compile(r'@"((?:\\.|[^"\\])*)"')
+SPEC = re.compile(r'%(?:\d+\$)?[+#0 \-]*\d*(?:\.\d+)?(?:hh|ll|[hlqztjL])?[@diuoxXfFeEgGaAcCsSp%]')
+
+
+def lookups(source):
+    """Collect all literal branches of the first argument, even nested ternaries."""
+    keys = set()
+    for match in CALL.finditer(source):
+        pos, depth = match.end(), 1
+        while pos < len(source) and depth:
+            literal = LITERAL.match(source, pos)
+            if literal:
+                keys.add(literal[1])
+                pos = literal.end()
+                continue
+            token = source[pos]
+            if token == ',' and depth == 1:
+                break
+            depth += (token == '(') - (token == ')')
+            pos += 1
+    return keys
+
+
+class LocalizationTest(unittest.TestCase):
+    def table(self, lang):
+        table = {}
+        for n, line in enumerate((MENU / f'{lang}.lproj/Localizable.strings').read_text().splitlines(), 1):
+            if not line.strip() or line.startswith('/*'):
+                continue
+            entry = ENTRY.fullmatch(line)
+            self.assertIsNotNone(entry, f'{lang} line {n}')
+            key, value = entry.groups()
+            self.assertNotIn(key, table, f'{lang} duplicate key on line {n}')
+            self.assertTrue(value.strip(), key)
+            table[key] = value
+        return table
+
+    def test_runtime_keys_and_parity(self):
+        en, zh = self.table('en'), self.table('zh-Hans')
+        keys = set()
+        for source in [*MENU.glob('*.m'), *MENU.glob('*.h')]:
+            keys.update(lookups(source.read_text()))
+        self.assertGreater(len(keys), 100)
+        self.assertEqual(en.keys(), zh.keys())
+        self.assertEqual(keys - en.keys(), set(), 'missing translations')
+        self.assertEqual(en.keys() - keys, set(), 'unused translations')
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertEqual(SPEC.findall(en[key]), SPEC.findall(zh[key]))
+        self.assertEqual(zh['panel.mem.kv.wired'], '固定内存')
+        self.assertNotIn('Free', en['panel.mem.kv.availSwap'])
+        self.assertNotIn(chr(96), en['changelog.upgradeHint'])
+
+    def test_darwin_main_bundle(self):
+        with tempfile.TemporaryDirectory() as out:
+            app = Path(out) / 'StatusFixture.app'
+            stage(app)
+            info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+            self.assertEqual(info['CFBundleExecutable'], 'popover-test')
+            self.assertEqual(info['CFBundleLocalizations'], ['en', 'zh-Hans'])
+            for lang in info['CFBundleLocalizations']:
+                name = f'{lang}.lproj/Localizable.strings'
+                staged = app / 'Contents/Resources' / name
+                self.assertEqual(staged.read_bytes(), (MENU / name).read_bytes())
+                table = self.table(lang)
+                self.assertIn('%@', table['mode.restore'])
+                self.assertIn('%@', table['mode.confirmed'])
+
+    def test_lookup_extraction(self):
+        self.assertEqual(lookups('LPop((v & 1) ? @"one" : @"two"); L(@"key"); '
+                                 'NSLocalizedString(@"macro", @"comment");'),
+                         {'one', 'two', 'key', 'macro'})
+        self.assertEqual(SPEC.findall('%.2f A %+.1f W %u%% 0x%x %@'), ['%.2f', '%+.1f', '%u', '%%', '%x', '%@'])
+
+
+if __name__ == '__main__':
+    unittest.main()

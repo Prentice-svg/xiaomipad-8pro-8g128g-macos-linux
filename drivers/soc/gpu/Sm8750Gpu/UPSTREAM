@@ -1,0 +1,50 @@
+Sm8750Gpu for Xiaomi Pad 8 Pro (piano) adapts the TurnipMetal kernel driver of
+yzddmr6/onepluspad-2pro-macos 1.0.0 (b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9)
+The GPU core, gpu_abi.h and A830Governor originate there. The board uses piano's
+firmware profile, SMEM IDs, IRQs, input boost, DDR arbiter and display floor.
+The following identifies the original components and their licences.
+
+Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), main 1a1321056ffc5428ae925f4680093718b46ca7c2
+(unixnu.lock pin."Adreno830"), MIT (adreno830/LICENSE, sha256 16fbc0170994a48f60938d9f0d992d3bad113383cf90882f75c206e079c2a2dc).
+  The native macOS adaptation in adreno830/ derives from this revision.
+    - only the macOS half is kept: no iPadOS IOAcceleratorES shell (NativeAdrenoAccelerator), no host-only NativeAdrenoClient and
+      NativeAdrenoBoard, no archive recipe;
+    - the layers above the ring and the contexts are in core/ (MIT): memory, address space, jobs, clients.
+      They replace NativeAdrenoMemory, SmmuMemory, Vm, Submit, UserClient, Publish and the wire layout of NativeAdrenoABI.h;
+    - A830Idle.h and A830Suspend.h (MIT): the GPU's idle power and the system suspend;
+    - A830Recovery runs every job but the one that hung again, and its watchdog tells a long computation from a hang.
+
+ArmSmmu4K (github.com/UniXNU/ArmSmmu4K), 3ba92451bd44bb742d11758fbfcd3a446ecad685, MIT (kits/ArmSmmu4K/LICENSE, sha256
+7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f). The revision Adreno830 1a13210 was built and tested against
+(its docs/PROGRESS.md: "ArmSmmu4K 3ba9245"). Taken from
+GitHub's archive of that commit. Kept: ArmSmmu4K.h, ArmSmmu4KContext and the TLB maintenance of ArmSmmu4KProgram. ArmSmmu4KPaged is this
+repository's (MIT).
+
+AdrenoPM4 (github.com/UniXNU/AdrenoPM4; local unixnu-research/AdrenoPM4), main 282606b528b2595bc4274ea7490b62b323f35a5f, MIT
+(kits/AdrenoPM4/LICENSE, sha256 199298ccf9aba4cfe9d364199ff19b9d0688b07d83b770b313cf80a6a3924c69): AdrenoPM4.c/.h (the PM4 packet
+encoder the ring uses), README.md and LICENSE unchanged; the A740 command helpers and tests left out.
+
+UniXNU-Pagani_SM8750 (github.com/Shad0w23333/UniXNU-Pagani_SM8750), 25b110978fec628cc29bf5bd1b5b5ce830156bfd (unixnu.lock),
+BSD-2-Clause-Patent (sha256 5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b), the 13T's GPU board:
+  package/PaganiGpuBoard.cpp (bd3ae49476ab8b1775f3c7b35f84478a90880cd382ac89ce6890d47aed21bc72)
+    -> board/Sm8750GpuBoard.cpp, board setup, slot/bank policy and power levels.
+  scripts/prepare-pagani-gpu-inputs.py (8adf18e9fd404a6d8a72ef0f23c5b1342ae59e66db65a8109ee95cb52c4e895b)
+    -> ancestry of the FDT reader, KGSL level-bin extraction, and board/Sm8750GpuInputs.h layout.
+  scripts/build-pagani-gpu.py (c63b3b5eb38d38476ab0781e68b85e8f9016ac24c66cd4f040073dd5583050a4)
+    -> ancestry of the firmware pins. The current loader supplies all four files together.
+
+macOS-DroidVM (github.com/Droid-VM/macOS-DroidVM) 11ac316 (branch el1/native-variant),
+BSD-2-Clause-Patent (SPDX headers): overlay/kext/DroidVMGpuKext.cpp (b312016ace4de3a69209626690234ca20ab3e25678b2a7ace1d1234b2109317b)
+and overlay/kext/DroidVMGpu.json (46b6274795be70cf55601616361b801edc8b58b7a9990104408e850e588ce7e7): the AGXAccelerator class (an
+IOAccelerator subclass carrying MetalPluginName/MetalPluginClassName) and its personality and
+vtable check, in board/Sm8750Gpu.cpp and ../Sm8750Gpu.json. The source kext is not linked.
+
+Data (facts, not code):
+  board/Sm8750GpuInputs.h and board/sm8750-gpu-inputs.json record piano's boot and live device-tree
+  properties. board/sm8750-gpu-firmware.json and ../piano/StockFirmware.h identify the Xiaomi
+  OS3.0.303.0.WPYCNXM vendor images. The firmware remains outside the repository and is checked
+  by ../VendorFirmwarePolicy.h before use.
+
+Specification only (never copied): Linux drm/msm, KGSL, clk/qcom, soc/qcom llcc-qcom (GPL-2.0; llcc-qcom for the LLCC v6 slice
+layout and ISLAND1's entry behind board/Sm8750LlccIsland.h). Adreno830's A830Regs.h
+and the generated A830HwInit.h are register facts as upstream ships them; nothing was added from GPL sources.

@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Prepare a private installation bundle; the receiving host needs only Python and fastboot."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import runpy
+import struct
+import subprocess
+import sys
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'tools/installer'))
+from main import digest
+import esp_firmware
+from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
+sys.path.insert(0, str(REPO / 'boot/menu'))
+import config as menu_config
+sys.path.insert(0, str(REPO / 'image'))
+from packed_ramdisk import split
+from root_inputs import disk_stat
+import system_disk
+
+
+BOOT_BATCH_FORMAT = 1
+_HEX = frozenset('0123456789abcdef')
+
+
+def _is_batch_filename(name):
+    return (isinstance(name, str) and bool(name)
+            and '/' not in name and '\\' not in name
+            and name not in ('.', '..'))
+
+
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX for ch in value)
+
+
+def find_boot_manifest(payload, uefi_esp):
+    """Locate a boot-products batch manifest governing payload or uefi_esp, if one exists."""
+    for path in (payload, uefi_esp):
+        parent = Path(path).resolve().parent
+        current = parent / 'boot-products/current'
+        if current.exists() or current.is_symlink():
+            manifest = current / 'manifest.json'
+            need(manifest.is_file(), f'Boot product manifest is missing or unreadable: {manifest}')
+            return manifest
+        if parent.parent.name == 'boot-products':
+            manifest = parent / 'manifest.json'
+            need(manifest.is_file(), f'Boot product manifest is missing or unreadable: {manifest}')
+            return manifest
+        sibling = parent / 'manifest.json'
+        if sibling.is_file():
+            try:
+                data = json.loads(sibling.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and ('payload_filename' in data or 'image_filename' in data):
+                return sibling
+    return None
+
+
+def verify_boot_batch(manifest_path, payload, uefi_esp):
+    """Verify payload and uefi_esp match the exact same boot-products batch manifest."""
+    manifest_path = Path(manifest_path)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Invalid boot product manifest {manifest_path}: {error}') from error
+    fmt = manifest.get('format') if isinstance(manifest, dict) else None
+    need(isinstance(manifest, dict) and not isinstance(fmt, bool) and fmt == BOOT_BATCH_FORMAT,
+         f'Unsupported boot product manifest format in {manifest_path}')
+    files = manifest.get('files')
+    payload_name = manifest.get('payload_filename')
+    image_name = manifest.get('image_filename')
+    need(isinstance(files, dict)
+         and _is_batch_filename(payload_name)
+         and _is_batch_filename(image_name)
+         and payload_name != image_name,
+         f'Incomplete or invalid boot product manifest: {manifest_path}')
+    batch_id = manifest.get('build_id') or manifest_path.parent.name
+    for role, name, path in (('payload', payload_name, Path(payload)), ('uefi_esp', image_name, Path(uefi_esp))):
+        entry = files.get(name)
+        size = entry.get('size') if isinstance(entry, dict) else None
+        sha = entry.get('sha256') if isinstance(entry, dict) else None
+        need(isinstance(entry, dict)
+             and not isinstance(size, bool) and isinstance(size, int) and size >= 0
+             and _is_sha256_hex(sha),
+             f'Boot product manifest {manifest_path} is missing or invalid {role} entry {name!r}')
+        actual_size = path.stat().st_size
+        actual_sha = digest(path)
+        need(actual_size == size and actual_sha == sha,
+             f'Boot batch mismatch for {role} ({path}) against batch {batch_id} ({manifest_path}): '
+             f'expected size={size} sha256={sha}, '
+             f'got size={actual_size} sha256={actual_sha}')
+    return manifest
+
+
+def pin_boot_batch_paths(manifest_path, manifest=None, *, verified_payload=None, verified_uefi_esp=None):
+    """Resolve and verify the immutable boot-products/<build-id>/ payload and image paths."""
+    resolved_manifest = Path(manifest_path).resolve()
+    batch_dir = resolved_manifest.parent
+    if manifest is None:
+        manifest = json.loads(resolved_manifest.read_text(encoding='utf-8'))
+    payload_name = manifest.get('payload_filename')
+    image_name = manifest.get('image_filename')
+    need(_is_batch_filename(payload_name) and _is_batch_filename(image_name) and payload_name != image_name,
+         f'Incomplete or invalid boot product manifest: {resolved_manifest}')
+    payload_path = batch_dir / payload_name
+    image_path = batch_dir / image_name
+    need(payload_path.is_file() and not payload_path.is_symlink()
+         and image_path.is_file() and not image_path.is_symlink(),
+         f'Immutable boot batch files are missing or symlinked in {batch_dir}')
+    already_same = (
+        verified_payload is not None
+        and verified_uefi_esp is not None
+        and Path(verified_payload).resolve() == payload_path
+        and Path(verified_uefi_esp).resolve() == image_path
+    )
+    if not already_same:
+        verify_boot_batch(resolved_manifest, payload_path, image_path)
+    return payload_path, image_path
+
+
+def payload_disks(payload):
+    """The RAM disks BOOT.BIN carries: the system disk's empty seed and, when it has one, the project image."""
+    with payload.open('rb') as stream:
+        kernel, tree, disks, _ = struct.unpack('<4I', stream.read(16))
+        stream.seek(1040 + kernel + tree)
+        images = split(stream.read(disks))
+    need(1 <= len(images) <= 2, 'BOOT.BIN must carry the system disk seed and at most the project image')
+    return images
+
+
+def seed_bytes(seed):
+    """The size of the disk an empty seed stands for (the store holds every page): 0 when the seed is not empty."""
+    magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', seed)
+    return logical if (magic, version, page, count) == (b'DBRDISK1', 1, 4096, 0) else 0
+
+
+def root_code(disk):
+    """Code identity of the system: the Mach-O records (path, architecture, code directory hash) the build's trust
+    cache covers, from the root-inventory.json beside disk.img. A boot payload fits an installed system when these
+    match; the APFS image bytes differ between otherwise identical builds."""
+    inventory = json.loads((disk.parent / 'root-inventory.json').read_text())
+    need(inventory['root_stat'] == disk_stat(disk), f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
+    records = sorted(inventory['records'], key=lambda r: (r['path'], r['cpu'], r['subtype']))
+    return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
+    p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
+    p.add_argument('--boot-batch-id', help=argparse.SUPPRESS)
+    p.add_argument('--installer-image', type=Path)
+    p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
+    p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
+    p.add_argument('--require-firmware', action='store_true', help='require the complete private ESP generation')
+    p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
+    p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
+    p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, piano-esp.fd and splash DTB')
+    p.add_argument('--version')
+    p.add_argument('--output', type=Path)
+    p.add_argument('--layout', choices=LAYOUTS, required=True,
+                   help='Target layout; build a separate full-capacity payload for each layout')
+    p.add_argument('--disk-gib', type=int, choices=sorted(DISK_PRESETS), default=512,
+                   help='Target UFS SKU in GB for data sizing (256 or 512, default: 512)')
+    p.add_argument('--disk-sectors', type=int,
+                   help='Exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
+    p.add_argument('--android-gib', type=int,
+                   help='Android userdata allocation in GiB (default: board minimum)')
+    p.add_argument('--linux-gib', type=int,
+                   help='Total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
+    p.add_argument('--print-disk-size-mib', action='store_true',
+                   help='Print the system disk size for --layout, without packaging')
+    args = p.parse_args()
+    sizes = dict(disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib], android_gib=args.android_gib,
+                 linux_gib=args.linux_gib)
+    capacity = disk_capacity_mib(args.layout, **sizes)
+    if args.print_disk_size_mib:
+        print(capacity)
+        return
+    for key in ('inputs', 'installer_image', 'disk', 'payload', 'stage0', 'uefi_esp', 'esp_files', 'version', 'output'):
+        if getattr(args, key) is None:
+            p.error('--' + key.replace('_', '-') + ' is required for packaging')
+    need((args.esp_files / 'EFI/UniXNU/UniXNU.efi').is_file(), 'Missing EFI/UniXNU/UniXNU.efi in --esp-files')
+    if 'linux' in LAYOUT_SYSTEMS[args.layout]:
+        need((args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi').is_file(),
+             'Missing EFI/UniXNU/Ext4Dxe.efi in --esp-files for a Linux layout')
+    disk_bytes = args.disk.stat().st_size
+    need(disk_bytes == capacity * MIB, f'Build the desktop with --layout {args.layout} for this allocation: '
+         f'its system disk must be {capacity} MiB, not {disk_bytes / MIB:g}')
+    batch_manifest = find_boot_manifest(args.payload, args.uefi_esp)
+    boot_batch_id = args.boot_batch_id
+    payload_path = args.payload
+    uefi_esp_path = args.uefi_esp
+    if batch_manifest is not None:
+        batch_manifest = batch_manifest.resolve()
+        batch_data = verify_boot_batch(batch_manifest, args.payload, args.uefi_esp)
+        manifest_batch_id = batch_data.get('build_id') or batch_manifest.parent.name
+        if boot_batch_id is not None:
+            need(boot_batch_id == manifest_batch_id,
+                 f'--boot-batch-id {boot_batch_id!r} does not match boot product manifest build_id '
+                 f'{manifest_batch_id!r} ({batch_manifest})')
+        else:
+            boot_batch_id = manifest_batch_id
+        payload_path, uefi_esp_path = pin_boot_batch_paths(
+            batch_manifest, batch_data,
+            verified_payload=args.payload, verified_uefi_esp=args.uefi_esp,
+        )
+    disks = payload_disks(payload_path)
+    need(seed_bytes(disks[0]) == disk_bytes,
+         'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
+    identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
+    current_revision = identity['revision']()
+    os.umask(0o077)
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=args.native)
+    if not args.native:
+        import tomllib
+        host_env = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
+        build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+        container = host_env['container_image'](build_pin, REPO, args.inputs.resolve(), out)
+        cpus = host_env['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        mounts = ['-v', f'{REPO}:/project:ro', '-v', f'{out}:/output']
+        # The inventory names disk.img by device, inode, size and mtime: check it here, outside the container, and hand
+        # its value in.
+        disk = args.disk.resolve()
+        native_args = ['--root-code-sha256', root_code(disk),
+                       '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
+                       '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
+        if args.require_firmware:
+            native_args += ['--require-firmware']
+        if boot_batch_id is not None:
+            native_args += ['--boot-batch-id', boot_batch_id]
+        if args.android_gib is not None:
+            native_args += ['--android-gib', str(args.android_gib)]
+        if args.linux_gib is not None:
+            native_args += ['--linux-gib', str(args.linux_gib)]
+        host_inputs = {
+            'installer_image': args.installer_image,
+            'disk': args.disk,
+            'payload': payload_path,
+            'esp_files': args.esp_files,
+            'stage0': args.stage0,
+            'uefi_esp': uefi_esp_path,
+        }
+        for key, host_path in host_inputs.items():
+            mounts += ['-v', f'{host_path.resolve()}:/input/{key}:ro']
+            native_args += ['--' + key.replace('_', '-'), '/input/' + key]
+        host_env['docker_run'](
+            container,
+            ['python3', '/project/tools/installer-pack', *native_args],
+            jobs=cpus,
+            mounts=mounts,
+            env=['PYTHONDONTWRITEBYTECODE=1', f'BOARD={os.environ.get("BOARD", "piano")}',
+                 f'PROJECT_REVISION={current_revision}'],
+        )
+        print(out / 'install.json')
+        return
+    files = {}
+    def add(role, path, destination):
+        target = out / destination
+        if path != target:
+            shutil.copyfile(path, target)
+        files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
+        return files[role]
+    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+    hook['validate_stage0_template'](args.stage0.read_bytes())
+    uefi_info = hook['read_uefi_input'](uefi_esp_path.read_bytes())
+    need(bool(uefi_info['dtb']), '--uefi-esp must carry the ABL splash handoff DTB')
+    add('payload', payload_path, 'BOOT.BIN')
+    with args.installer_image.open('rb') as stream:
+        stream.seek(-64, os.SEEK_END)
+        need(stream.read(4) == b'AVBf', 'installer must be AVB sealed')
+    add('installer', args.installer_image, 'installer.img')
+    add('stage0', args.stage0, 'stage0.bin')
+    add('uefi_esp', uefi_esp_path, 'uefi-esp.img')
+    add('uni_xnu_efi', args.esp_files / 'EFI/UniXNU/UniXNU.efi', 'UniXNU.efi')
+    if 'linux' in LAYOUT_SYSTEMS[args.layout]:
+        add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi', 'Ext4Dxe.efi')
+    toml_text = menu_config.generate_unixnu_toml(LAYOUT_SYSTEMS[args.layout])
+    (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
+    add('unixnu_toml', out / 'unixnu.toml', 'unixnu.toml')
+    # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.
+    # The header goes in a second image, flashed last: an installation that stops earlier leaves no valid store.
+    store_bytes = macos_bytes(args.layout, **sizes)
+    pages, present, _ = system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
+    system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
+    add('disk', out / 'disk.sparse', 'disk.sparse')
+    add('disk_header', out / 'disk-header.sparse', 'disk-header.sparse')
+    # Memory maps are built at boot; update compares the installed System volume and root_code_sha256.
+    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk))
+    # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
+    if len(disks) == 2:
+        version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
+    esp_firmware.add_to_bundle(args.esp_files, version, add, required=args.require_firmware)
+    (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
+    add('version', out / 'VERSION', 'VERSION')
+    image = out / 'esp.fat'
+    subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
+                    '-T', str(GIB // SECTOR), '-h', '1', '-s', '1', '-c', '1', '-H', '0',
+                    '-v', 'MACOS_ESP', '::'], check=True)
+    for directory in ('::/EFI', '::/EFI/DARWIN', '::/EFI/UniXNU'):
+        subprocess.run(['mmd', '-i', image, directory], check=True)
+    if args.esp_files:
+        for entry in sorted(args.esp_files.iterdir()):
+            subprocess.run(['mcopy', '-i', image, '-s', '-o', entry, '::/'], check=True)
+    subprocess.run(['mcopy', '-i', image, '-o', out / 'unixnu.toml', '::/EFI/UniXNU/unixnu.toml'], check=True)
+    for name in ('BOOT.BIN', 'VERSION'):
+        subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
+    add('esp', image, 'esp.fat')
+    manifest = dict(format=2, layout=args.layout, **version, store_bytes=store_bytes, files=files)
+    (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    build_params = dict(layout=args.layout, disk_sectors=sizes['disk_sectors'],
+                        disk_bytes=disk_bytes, store_bytes=store_bytes)
+    if args.android_gib is not None:
+        build_params['android_gib'] = args.android_gib
+    if args.linux_gib is not None:
+        build_params['linux_gib'] = args.linux_gib
+    precomputed = {}
+    for entry in files.values():
+        st = (out / entry['name']).stat()
+        precomputed[entry['name']] = {
+            'size': entry['bytes'],
+            'sha256': entry['sha256'],
+            'mtime_ns': st.st_mtime_ns,
+            'dev': st.st_dev,
+            'ino': st.st_ino,
+        }
+    release_manifest = runpy.run_path(str(REPO / 'tools/build-support/release_manifest.py'))
+    release_manifest['write_release_manifest'](
+        out,
+        [entry['name'] for entry in files.values()],
+        version=args.version,
+        revision=current_revision,
+        board=os.environ.get('BOARD') or 'piano',
+        boot_batch_id=boot_batch_id,
+        build_params=build_params,
+        write_version=False,
+        precomputed=precomputed,
+    )
+    print(out / 'install.json')
+    print('Private bundle: contains Apple and possibly per-device inputs. Do not publish it.')
+
+
+if __name__ == '__main__':
+    main()

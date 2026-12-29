@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host tests for piano-osk automatic Accessibility Keyboard policy and HID keyboard classification.
+#include "../OskPolicy.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+static void testDeviceClassification() {
+    // Non-keyboard HID devices and boundary usages are ignored.
+    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 7u)); // Keypad
+    assert(!piano_osk_is_external_keyboard(false, "USB", 2u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", 6u, 1u));
+
+    // PianoKeyboard reports its I2C cover and trackpad as Built-In. Attachment is observed separately.
+    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(true, "USB", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "SPI", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "Bluetooth", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "Virtual", 1u, 6u));
+
+    // Composite devices can offer shortcuts without being physical keyboards.
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 13u, 2u)); // Pen
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 2u));  // Mouse
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 1u));  // Pointer
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 5u));             // Gamepad
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 12u, 1u)); // Consumer control
+    assert(!piano_osk_is_external_keyboard(false, "USB", 13u, 2u));                  // Digitizer
+
+    // A physical keyboard with primary usage (1, 6) counts regardless of vendor.
+    assert(piano_osk_is_external_keyboard(false, "USB", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "BluetoothLowEnergy", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Serial", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "I2C", 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, nullptr, 1u, 6u));
+}
+
+static void testLetters() {
+    const auto types = [](std::initializer_list<uint8_t> d) { return piano_osk_types_letters(d.begin(), d.size()); };
+    // Stylus with five slots for F21 alone.
+    assert(!types({0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70, 0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0, 0xc0}));
+    // The boot keyboard of HID 1.11, appendix E.6: modifiers, LEDs, then six slots for the keys 0 to 101.
+    assert(types({0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2,
+                  0x95, 5, 0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2, 0x95, 6, 0x75, 8, 0x25, 0x65, 0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0, 0xc0}));
+    assert(types({0x05, 7, 0x19, 4, 0x2a, 0xff, 0, 0x81, 2}));     // a bit for each key, two-byte maximum
+    assert(types({0x05, 7, 0x09, 4, 0x81, 2}));
+    assert(!types({0x05, 7, 0x19, 0, 0x29, 0x65, 0x91, 0}));       // an output is not a key
+    assert(!types({0x05, 9, 0x19, 1, 0x29, 5, 0x81, 2}));          // mouse buttons 1 to 5
+    assert(!types({0x05, 7, 0x19, 0, 0x2a, 0xff}));                // cut short
+    assert(!types({}));
+    // Logitech's M585 mouse (#831): keys 0 to 164 and no light. With lights it is a keyboard that has a touchpad.
+    std::vector<uint8_t> m585 = {
+        5, 1, 9, 6, 0xa1, 1, 0x85, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1,
+        0x95, 8, 0x81, 2, 0x95, 6, 0x75, 8, 0x15, 0, 0x26, 0xa4, 0, 5, 7, 0x19, 0, 0x2a, 0xa4, 0,
+        0x81, 0, 0xc0, 5, 1, 9, 2, 0xa1, 1, 0x85, 2, 9, 1, 0xa1, 0, 0x95, 0x10, 0x75, 1, 0x15,
+        0, 0x25, 1, 5, 9, 0x19, 1, 0x29, 0x10, 0x81, 2, 5, 1, 0x16, 1, 0xf8, 0x26, 0xff, 7, 0x75,
+        0x0c, 0x95, 2, 9, 0x30, 9, 0x31, 0x81, 6, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 9, 0x38, 0x81,
+        6, 0x95, 1, 5, 0x0c, 0x0a, 0x38, 2, 0x81, 6, 0xc0, 0xc0, 6, 0x43, 0xff, 0x0a, 2, 2, 0xa1, 1,
+        0x85, 0x11, 0x75, 8, 0x95, 0x13, 0x15, 0, 0x26, 0xff, 0, 9, 2, 0x81, 0, 9, 2, 0x91, 0, 0xc0};
+    assert(!piano_osk_types_letters(m585.data(), m585.size()));
+    for (const uint8_t b : {0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2}) m585.push_back(b);
+    assert(piano_osk_types_letters(m585.data(), m585.size()));
+}
+
+static void testStartupAndCoverTransitions() {
+    // Boot with cover attached and seeded OSK enabled -> hides OSK immediately.
+    PianoOskPolicy p;
+    piano_osk_init(&p);
+    PianoOskDecision d = piano_osk_evaluate(&p, true, 0, true, false);
+    assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
+    assert(std::strcmp(d.reason, "startup-keyboard-present") == 0);
+
+    // Duplicate attached notification does not override manual user toggle (user opened OSK manually).
+    d = piano_osk_evaluate(&p, true, 0, true, false);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
+
+    // Cover detaches while OSK is currently off -> shows OSK.
+    d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
+    assert(std::strcmp(d.reason, "keyboard-removed") == 0);
+
+    // Closed by the user with no physical keyboard -> shown again (the only way to type, also at the login window).
+    d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
+    assert(std::strcmp(d.reason, "closed-without-keyboard") == 0);
+
+    // The OSK reported on again after that -> nothing to do.
+    d = piano_osk_evaluate(&p, false, 0, true, false);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
+
+    // Cover re-attaches while OSK is on -> hides OSK.
+    d = piano_osk_evaluate(&p, true, 0, true, false);
+    assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
+    assert(std::strcmp(d.reason, "keyboard-present") == 0);
+
+    // Boot with no cover and OSK off -> shows OSK on startup.
+    piano_osk_init(&p);
+    d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
+    assert(std::strcmp(d.reason, "startup-no-keyboard") == 0);
+
+    // Boot with no cover and OSK already on -> leaves it alone.
+    piano_osk_init(&p);
+    d = piano_osk_evaluate(&p, false, 0, true, false);
+    assert(d.action == PIANO_OSK_NONE && !d.hasKeyboard);
+    assert(std::strcmp(d.reason, "startup-already-shown") == 0);
+}
+
+static void testExternalKeyboardInteraction() {
+    PianoOskPolicy p;
+    piano_osk_init(&p);
+
+    // Start detached with no external keyboard -> OSK shown.
+    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW);
+
+    // Plug in USB keyboard -> hides OSK.
+    d = piano_osk_evaluate(&p, false, 1, true, false);
+    assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
+
+    // Attach cover while USB keyboard is still plugged -> still has keyboard, no-op.
+    d = piano_osk_evaluate(&p, true, 1, false, false);
+    assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
+
+    // Detach cover while USB keyboard remains plugged -> stays hidden!
+    d = piano_osk_evaluate(&p, false, 1, false, false);
+    assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
+
+    // With a keyboard, closing the OSK and opening it by hand are both left alone.
+    d = piano_osk_evaluate(&p, false, 1, true, false);
+    assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
+    d = piano_osk_evaluate(&p, false, 1, false, false);
+    assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
+
+    // Unplug USB keyboard with cover detached -> shows OSK.
+    d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
+}
+
+static void testSwitchControl() {
+    // Switch Control must never be clobbered on startup, attach, or detach.
+    PianoOskPolicy p;
+    piano_osk_init(&p);
+    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, true);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
+    d = piano_osk_evaluate(&p, true, 0, true, true);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
+
+    // Once Switch Control is turned off, subsequent keyboard transitions resume normal OSK handling.
+    d = piano_osk_evaluate(&p, false, 0, false, false);
+    assert(d.action == PIANO_OSK_SHOW && std::strcmp(d.reason, "keyboard-removed") == 0);
+}
+
+int main() {
+    testDeviceClassification();
+    testLetters();
+    testStartupAndCoverTransitions();
+    testExternalKeyboardInteraction();
+    testSwitchControl();
+    std::puts("osk policy PASS");
+    return 0;
+}

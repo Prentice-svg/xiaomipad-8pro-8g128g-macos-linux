@@ -1,0 +1,145 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Adapted from yzddmr6 mainline
+# 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, initramfs/{init,usb-acm} (adapted).
+export PATH=/bin:/usr/bin:/usr/sbin:/sbin LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+umask 077
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+# The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel
+mount -t tmpfs -o mode=0700 tmpfs /run
+mkdir -p /dev/shm /tmp /lib/firmware
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=0700 tmpfs /lib/firmware && touch /run/firmware-tmpfs
+abl=/sys/firmware/devicetree/base/chosen/piano,abl-bootargs
+if [ -s "$abl" ]; then
+    tr -d '\000' <"$abl" >/run/abl-bootargs
+    # A direct fastboot boot must never retire the previous installer.
+    if [ -d /sys/firmware/efi ] && [ -s /sys/firmware/devicetree/base/chosen/piano,installed-os ]; then
+        touch /run/installer-efi
+    fi
+else
+    cat /proc/cmdline >/run/abl-bootargs
+fi
+exec </dev/console >/dev/console 2>&1
+. /etc/installer-board
+# The RAM session returns to fastboot once the host has given no command for
+# SESSION_SECONDS, or one command has run that long: installer-server marks the
+# uptime as each command starts and ends. A host that disconnects or a command
+# that hangs leaves the tablet in fastboot; a slow but working transfer never
+# ends the session. A host transaction can park the RAM image on
+# boot_a for recovery during provisioning. A kernel hang is covered by the Gunyah watchdog
+# when the platform exposes it.
+read -r up _ </proc/uptime; echo "${up%.*}" >/run/installer-active
+(
+    while sleep 10; do
+        [ ! -f /run/installer-hold ] || continue
+        read -r up _ </proc/uptime; read -r last </run/installer-active || last=
+        [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || {
+            [ ! -f /run/installer-hold ] || continue
+            break
+        }
+    done
+    sync; reboot-bootloader; reboot -f
+) &
+for wd in /sys/class/watchdog/watchdog*; do
+    [ -f "$wd/identity" ] || continue
+    if [ "$(cat "$wd/identity")" = 'Gunyah Watchdog' ]; then
+        watchdog -T 30 -t 5 "/dev/${wd##*/}"
+    fi
+done
+# Storage and the USB controller probe asynchronously. There is no installed
+# root, filesystem repair, swap activation or automatic storage mount.
+i=0
+until [ -b "$DISK" ] && [ -e /sys/class/udc/* ]; do
+    i=$((i+1)); [ "$i" -lt 60 ] || break
+    sleep 1
+done
+for entry in /sys/class/block/*/uevent; do
+    name=$(sed -n 's/^PARTNAME=//p' "$entry")
+    dev=$(sed -n 's/^DEVNAME=//p' "$entry")
+    [ -z "$name" ] || ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
+done
+# Only a confirmed install transaction can lift the disk's read-only bit.
+blockdev --setro "$DISK" && touch /run/disk-protected
+mount -t configfs configfs /sys/kernel/config
+g=/sys/kernel/config/usb_gadget/piano-installer
+mkdir -p "$g"
+echo "$USB_VENDOR" >"$g/idVendor"
+echo "$USB_PRODUCT" >"$g/idProduct"
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
+cmdline=/run/abl-bootargs
+[ -s "$cmdline" ] || cmdline=/proc/cmdline
+serial=$(tr ' ' '\n' <"$cmdline" | sed -n 's/^androidboot.serialno=//p' | head -n 1)
+echo "$serial" >"$g/strings/0x409/serialnumber"
+echo 'Xiaomi Pad 8 Pro RAM installer' >"$g/strings/0x409/product"
+echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
+echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
+echo 100 >"$g/configs/c.1/MaxPower"
+mkdir "$g/functions/acm.GS0"
+ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+set -- /sys/class/udc/*
+echo "${1##*/}" >"$g/UDC"
+# Keep module probes and the RTC wait off the ACM path.
+if [ -x /bin/installer-setup ] && [ -f /run/firmware-tmpfs ] && [ -f /run/disk-protected ]; then
+    (
+        # Fastboot reboot-mode and rtc@6100 share the same pinned SDAM supplier.
+        for mod in nvmem_qcom-spmi-sdam autoload/02-nvmem-reboot-mode rtc-pm8xxx; do
+            insmod "/lib/modules/$mod.ko" || :
+        done
+        # Allow up to 2 s for rtc0 to register. Only set the RAM system clock.
+        rtc=/sys/class/rtc/rtc0/since_epoch
+        i=0
+        while [ ! -r "$rtc" ] && [ "$i" -lt 20 ]; do
+            sleep 0.1
+            i=$((i+1))
+        done
+        if [ -r "$rtc" ] && read -r epoch <"$rtc"; then
+            case "$epoch" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$epoch" -ge "$CLOCK_FLOOR" ] && [ "$epoch" -lt 4102444800 ]; then
+                        date -u -s "@$epoch"
+                    fi ;;
+            esac
+        fi
+        # MSM waits for the DP bridge even on the internal panel. THP follows panel enable.
+        # fw_devlink needs the ADC supplier and PDR opens QRTR sockets during GLINK probe.
+        for mod in qcom-vadc-common qcom-spmi-adc5-gen3 qrtr qmi_helpers qcom_pdr_msg pdr_interface \
+                   aux-hpd-bridge fsa4480 pmic_glink pmic_glink_altmode; do
+            insmod "/lib/modules/$mod.ko" || :
+        done
+        # Opening simpledrm just before takeover leaves the UI with a stale fd.
+        # Give fb0 up to 5 s (50 x 100 ms) to reappear, then try the available framebuffer.
+        i=0
+        while :; do
+            fb=$(cat /sys/class/graphics/fb0/name 2>/dev/null)
+            case "$fb" in
+                msmdrmfb|msm-kmsdrmfb) [ -c /dev/fb0 ] && break ;;
+            esac
+            [ "$i" -lt 50 ] || break
+            sleep 0.1
+            i=$((i+1))
+        done
+        echo "Starting installer-setup with fb0=${fb:-unavailable} after $i polls"
+        exec setsid installer-setup
+    ) </dev/null >/run/installer-setup.log 2>&1 &
+else
+    # Recovery-only boots still need the maintenance pair to return to fastboot.
+    (
+        for mod in /lib/modules/autoload/*.ko; do
+            [ -f "$mod" ] && insmod "$mod" || :
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+# The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
+# prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.
+while :; do
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done

@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: 架构与设计提案 / Architecture & Design Proposal (RFC)
+description: 缺证据、扩大权限或隔离、非测试增删超过 300 行或超过两个模块须先协商 / Agree first for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules.
+labels: [design]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
+        Read [CONTRIBUTING.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
+        设计共识须由人确认。仅提供脱敏证据，设备操作须另行明确授权具体目标和动作。
+        Maintainers confirm design agreement. Provide redacted evidence only. Device operations require separate authorization for the exact target and action.
+  - type: textarea
+    id: gap
+    attributes:
+      label: 1. 问题定义与端到端价值 / 1. Problem Statement & End-to-End Impact (Gap)
+      description: 当前缺失的能力、性能瓶颈或架构缺陷是什么？附实测数据、日志、寄存器读数或明确源码证据；说明端到端生效所需的前置条件是否已具备 / Concrete user-visible gap backed by measurements, logs, register dumps, or source lines, plus end-to-end prerequisites
+    validations:
+      required: true
+  - type: textarea
+    id: origin
+    attributes:
+      label: 2. 行为参照与根因边界 / 2. Reference Specification & Root-Cause Origin
+      description: |
+        记录同机实证、piano 设备树节点与提交、对应 HyperOS 4 或同版本 Mac17,11 行为及首次偏离点。
+        明确负责模块及同源问题的其他路径。
+        Cite same-device observations, the pinned piano DT node and revision, matching HyperOS 4 or same-build Mac17,11 and the first divergence. Identify the owner and other paths with the same cause.
+    validations:
+      required: true
+  - type: textarea
+    id: minimal
+    attributes:
+      label: 3. 最小架构机制与接口契约 / 3. Minimal Architecture & Interface Contract
+      description: |
+        说明数据结构、接口不变量、复用路径和可独立验证的提交。列出常数与超时出处，避免无硬件依据的开关、轮询、延时和兼容分支。说明线程与中断的锁序、DMA/SMMU 映射寿命及故障清理。
+        Give data structures, interface invariants, reused paths and independently testable commits. Source constants and timeouts. Avoid switches, polling, delays or compatibility paths without hardware evidence. Explain thread and IRQ lock order, DMA/SMMU mapping lifetimes and error cleanup.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 4. 验证矩阵与放行判据 / 4. Verification Matrix & Acceptance Criteria
+      description: |
+        列出量化通过条件和未测范围。说明 ASan/UBSan 主机测试如何在修复前或注入故障时失败、修复后通过。竞态给出复现器与压力轮数。性能或功耗给出同量具、同条件下修改前后和同机 Ubuntu 的对照。分开记录主机与真机结果。
+        Give measurable pass criteria and gaps. Explain how ASan/UBSan host tests fail before the fix or with an injected fault and pass afterward. Include a race reproducer and stress counts where relevant. Compare performance or power before, after and against same-device Ubuntu under matched conditions and instruments. Separate host and device results.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 5. 影响范围与安全隔离边界 / 5. Affected Scope & Security/Containment Boundary
+      description: 涉及的仓库目录、预计非测试增删行数，以及是否改变用户态权限校验、沙盒规则、SMMU 映射范围或分区写保护策略 / Modules touched, estimated non-test additions and deletions, and any impact on privilege, sandbox, SMMU aperture, or storage write protection
+      placeholder: |
+        - 涉及模块 / Modules:
+        - 预计非测试代码规模 / Estimated non-test LOC:
+        - 安全、权限与存储隔离边界 / Security & storage boundary: 无变化 / Unchanged
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 合规与来源确认 / Compliance & Provenance
+      options:
+        - label: 我已确认提案不含 Apple 二进制/恢复镜像内容、设备序列号、MAC 地址、单机校准数据、凭据或个人路径 / Confirmed free of Apple binaries/images, serial numbers, wireless addresses, per-device calibration, credentials, or personal paths
+          required: true

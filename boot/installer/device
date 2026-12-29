@@ -1,0 +1,129 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Read-only inspection helpers for the host installation transaction.
+set -eu
+. /etc/installer-board
+
+sdam_nvmem() {
+    for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+        [ -e "$d/of_node" ] || continue
+        node=$(readlink -f "$d/of_node" 2>/dev/null) || continue
+        case "$node" in
+            */"$SDAM_OF_SUFFIX") ;;
+            *) continue ;;
+        esac
+        hdr=$(dd if="$d/nvmem" bs=1 count=1 skip="$SDAM_HEADER_OFFSET" status=none 2>/dev/null | base64 | tr -d '\n')
+        [ "$hdr" = "$SDAM_HEADER_B64" ] || continue
+        printf '%s/nvmem\n' "$d"
+        return 0
+    done
+    return 1
+}
+
+case "$1" in
+inspect)
+    printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
+    printf 'CMDLINE='
+    abl=/sys/firmware/devicetree/base/chosen/piano,abl-bootargs
+    if [ -s "$abl" ]; then
+        tr -d '\000\n' <"$abl"
+        printf ' '
+        tr ' ' '\n' </proc/cmdline | grep -E '^(rdinit|piano.installer)=' | tr '\n' ' '
+        echo
+    else
+        cat /proc/cmdline
+    fi
+    printf 'SECTOR='; blockdev --getss "$DISK"
+    echo TABLE
+    sgdisk --print "$DISK"
+    for n in $(sgdisk --print "$DISK" | awk '$1 ~ /^[0-9]+$/ {print $1}'); do
+        sgdisk --info="$n" "$DISK"
+    done
+    echo MOUNTS
+    cat /proc/mounts
+    ;;
+boot-info)
+    for name in boot_a init_boot_a vendor_boot_a; do
+        path="/dev/disk/by-partlabel/$name"
+        printf '%s ' "$name"; blockdev --getsize64 "$path"
+        sha256sum "$path"
+    done
+    ;;
+android-archive)
+    mkdir -p /run/linux
+    n=$(sgdisk --print "$DISK" | awk '$NF == "linux_rootfs" {print $1}')
+    test -n "$n"
+    mount -t ext4 -o ro,noload "$DISK$n" /run/linux
+    trap 'cd / 2>/dev/null || :; umount /run/linux 2>/dev/null || :' EXIT
+    cd /run/linux/var/lib/piano/switch/android
+    sha256sum -c SHA256SUMS
+    for name in boot init_boot vendor_boot; do
+        test "$(stat -c %s "$name.img")" = "$(blockdev --getsize64 /dev/disk/by-partlabel/${name}_a)"
+    done
+    cd /
+    umount /run/linux
+    trap - EXIT
+    ;;
+sensors|collect-sensors|stock-probe|probe-stock|collect-stock|collect-owner|collect-touch)
+    # The supervisor owns the 60 s deadline. The child loads socinfo, dm-mod and
+    # erofs and uses only read-only private mounts, including ro,noload for persist.
+    exec /usr/bin/python3.12 -IBS /opt/tools/installer/stock_device.py "$1"
+    ;;
+version)
+    mkdir -p /run/esp
+    n=$(sgdisk --print "$DISK" 2>/dev/null | awk '$NF == "macos_esp" {print $1}')
+    test -n "$n"
+    mount -t vfat -o ro "$DISK$n" /run/esp
+    trap 'umount /run/esp 2>/dev/null || :' EXIT
+    if [ -f /run/esp/EFI/DARWIN/VERSION ]; then cat /run/esp/EFI/DARWIN/VERSION; else echo unknown; fi
+    umount /run/esp
+    trap - EXIT
+    ;;
+clear-boot-state)
+    nonce=${2:-1}
+    case "$nonce" in
+        ''|0*|*[!0-9]*) echo "Invalid trial nonce: $nonce" >&2; exit 1 ;;
+    esac
+    [ "$nonce" -ge 1 ] && [ "$nonce" -le 127 ] || { echo "Trial nonce out of range: $nonce" >&2; exit 1; }
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    printf '\000\000\000\000\000\000\001\376' | dd of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "AAAAAAAAAf4=" ] || { echo "SDAM2 trial sentinel readback mismatch: $chk" >&2; exit 1; }
+    inv=$((255 - nonce))
+    # Write complement first so a torn write is never paired; leave guard bytes untouched.
+    printf "\\$(printf '%03o' "$inv")" | dd of="$nv" bs=1 count=1 seek="$((SDAM_TRIAL_OFFSET + 1))" conv=notrunc status=none
+    printf "\\$(printf '%03o' "$nonce")" | dd of="$nv" bs=1 count=1 seek="$SDAM_TRIAL_OFFSET" conv=notrunc status=none
+    want_trial=$(printf "\\$(printf '%03o' "$nonce")\\$(printf '%03o' "$inv")" | base64 | tr -d '\n')
+    chk_trial=$(dd if="$nv" bs=1 count=2 skip="$SDAM_TRIAL_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk_trial" = "$want_trial" ] || { echo "SDAM2 trial token readback mismatch: $chk_trial" >&2; exit 1; }
+    rm -f /sys/fs/pstore/* 2>/dev/null || :
+    ;;
+clear-sdam-guard)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    dd if=/dev/zero of="$nv" bs=1 count=2 seek="$SDAM_TRIAL_OFFSET" conv=notrunc status=none
+    ;;
+set-next-boot)
+    # One-shot request [target, ~target] at SDAM_OFFSET+0..+1 (boot/stage0/handoff.h).
+    case "${2:-}" in
+        android) val='\001'; inv='\376'; want='Af4=' ;;
+        macos)   val='\002'; inv='\375'; want='Av0=' ;;
+        linux)   val='\003'; inv='\374'; want='A/w=' ;;
+        *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
+    esac
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    # Write complement first so a torn write is never paired; leave +2..+7 guard and stage marker untouched.
+    printf "$inv" | dd of="$nv" bs=1 count=1 seek="$((SDAM_OFFSET + 1))" conv=notrunc status=none
+    printf "$val" | dd of="$nv" bs=1 count=1 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=2 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "$want" ] || { echo "SDAM2 next-boot readback mismatch: $chk" >&2; exit 1; }
+    ;;
+check-default-boot)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    sdam_b64=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    trial_b64=$(dd if="$nv" bs=1 count=2 skip="$SDAM_TRIAL_OFFSET" status=none | base64 | tr -d '\n')
+    printf 'SDAM_B64=%s\nTRIAL_B64=%s\nCONSOLE\n' "$sdam_b64" "$trial_b64"
+    cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
+    ;;
+*) echo 'Unknown installer operation' >&2; exit 1 ;;
+esac

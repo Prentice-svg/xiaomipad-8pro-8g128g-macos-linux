@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Package a fileset KC and its board ADT for a temporary v2 boot."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+BOARD = ROOT / "boards" / os.environ.get("BOARD", "piano")
+ADT = ROOT / "boot/adt"
+BASE_ARGS = None  # derived from pins/firmware.lock.toml per board
+# The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
+# /chosen/unique-chip-id: the loader replaces this placeholder, and board.toml's mac-address-wifi0, with the values the
+# installer wrote to EFI/DARWIN/IDENTITY.BIN on the ESP. A boot without that file keeps both placeholders.
+PLACEHOLDER_ECID = "0000000000000001"
+
+def abl_dtb(path, work, splash_region):
+    if not splash_region:
+        return path.read_bytes()
+    # The stock display driver looks up /reserved-memory/splash_region. Preserve the overlay
+    # sink and the rest of the released ABL tree; boot-hook names or adds that node.
+    gop = tomllib.loads((BOARD / "gop.toml").read_text())["arm-io"]["gop-display"]["u64"]
+    hook = runpy.run_path(str(ROOT / "tools/boot-hook.py"))
+    return hook["ensure_splash_dtb"](path.read_bytes(), gop["framebuffer-base"], gop["framebuffer-size"])
+
+
+def board_dts(dts_path=None):
+    """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
+    device tree at boot."""
+    if dts_path is None:
+        files = sorted(BOARD.glob("*.dts"))
+        if len(files) != 1:
+            raise ValueError(f"{BOARD}: expected one .dts file")
+        dts_path = files[0]
+    template = Path(dts_path).read_text()
+    marker = "/* XNU_RAM_REG */"
+    node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
+    if node is None or template.count(marker) != 1:
+        raise ValueError("Expected one XNU_RAM_REG marker in the board memory node")
+    return template.replace('memory@' + node[1], 'memory@80000000').replace(
+        marker, 'reg = <0x0 0x80000000 0x0 0x80000000>;')
+
+def loader_shim(work, config, fd_size, appended_bytes):
+    watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
+                               sequence="bark,bite,control,ping")
+    tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+    return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c",
+                         appended_bytes=appended_bytes)
+
+
+def compile_esp_parts(fd, directory):
+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        work = Path(tmp)
+        (directory / "esp-shim.bin").write_bytes(loader_shim(work, config, fd.stat().st_size, 0))
+        dts = work / "board.dts"
+        dts.write_text(board_dts())
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-i", ADT / "dts",
+                        "-o", directory / "board.dtb", dts], check=True)
+
+
+def stage_adt_sources(work):
+    """Patch temporary copies of the imported generator modules (boot/adt/unixnu)."""
+    target = work / "UniXNU"
+    modules = target / "scripts/unixnu"
+    modules.mkdir(parents=True)
+    for name in ("__init__.py", "config.py", "devicetree.py", "profiles.py", "util.py"):
+        shutil.copyfile(ADT / "unixnu" / name, modules / name)
+    # The RAM installer stages these two patches at image build time.
+    if (ADT / "unixnu/.installer-patched").is_file() and ROOT == Path("/opt/installer/src"):
+        return
+    for patch in ("unixnu-chosen-children.patch", "adt-memory-banks.patch"):
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "boot/patches" / patch],
+                       cwd=target, check=True)
+
+
+USERLAND_BOOT_PREFIXES = (
+    "-v",
+    "sheng-smp",
+    "rootauth",
+    "offline-apfs-load",
+    "native-ufs-root",
+    "data-",
+    "sm8750-wifi-",
+    "sm8750-rotate",
+    "piano-touch-rotate",
+    "sm8750-bt",
+    "bt_pcie_srs",
+    "bt-transport-override",
+    "sm8750-usb-shell",
+)
+
+
+# Reserve 128 bytes in DarwinBoot's 1024-byte CommandLine so unixnu.toml per-entry args always fit.
+COMMAND_LINE_HEAD_CAP = 896
+
+
+def split_boot_args(text):
+    """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/piano-boot-args (<4096 B total).
+
+    Userland daemons (e.g. sm8750-airportd-kick, sm8750-rotated) inspect sysctl kern.bootargs,
+    which XNU truncates at 1024 bytes, whereas kernel PE_parse_boot_argn reads the merged
+    buffer (CommandLine + /chosen/piano-boot-args). Keep userland-relevant tokens in head
+    while leaving room in CommandLine for DarwinLoader to append menu entry arguments.
+    """
+    raw = text.encode("ascii")
+    if any(b < 0x20 or b > 0x7E for b in raw):
+        raise ValueError("boot-args must be printable ASCII")
+    tokens = text.split()
+    if not tokens:
+        raise ValueError("boot-args must not be empty")
+    if len(raw) < COMMAND_LINE_HEAD_CAP:
+        return " ".join(tokens).encode("ascii"), None
+    if len(raw) >= 4096:
+        raise ValueError(f"boot-args ({len(raw)} bytes) exceeds merged 4095-byte kernel buffer")
+    priority = [t for t in tokens if t.startswith(USERLAND_BOOT_PREFIXES)]
+    rest = [t for t in tokens if not t.startswith(USERLAND_BOOT_PREFIXES)]
+    ordered = priority + rest
+    head_tokens = []
+    head_len = 0
+    for tok in ordered:
+        added = len(tok) if not head_tokens else 1 + len(tok)
+        if head_len + added < COMMAND_LINE_HEAD_CAP:
+            head_tokens.append(tok)
+            head_len += added
+        else:
+            break
+    if len(head_tokens) < len(priority):
+        raise ValueError("userland-visible boot-args exceed CommandLine head budget")
+    tail_tokens = ordered[len(head_tokens):]
+    head = " ".join(head_tokens).encode("ascii")
+    tail = " ".join(tail_tokens)
+    if not head or not tail or len(head) >= COMMAND_LINE_HEAD_CAP or len(head) + 1 + len(tail.encode("ascii")) >= 4096:
+        raise ValueError("split boot-args exceeds DarwinBoot or merged kernel limits")
+    return head, tail
+
+
+def write_identity_with_tail(src, dst, tail, persistent=False):
+    """Copy board identity and inject firmware versions, /chosen/piano-boot, and optional boot arguments.
+
+    persistent: the Data volume survives reboots (data-persist other than 0). Without payload.adt.persistent_data the
+    device tree says /chosen/ephemeral-storage = 1, and usermanagerd then skips its persona manager and aborts.
+    """
+    text = src.read_text()
+    cfg = tomllib.loads(text)
+    if "piano-boot" in cfg.get("adt", {}).get("chosen", {}):
+        raise ValueError(f"{src}: /chosen/piano-boot is derived from [boot.stage0]; do not duplicate it")
+    if persistent:
+        section = "[payload.adt]\n"
+        if section not in text:
+            raise ValueError(f"missing {section.strip()} section in {src}")
+        text = text.replace(section, section + "persistent_data = true\n", 1)
+    values = runpy.run_path(str(ROOT / 'tools/project_identity.py'))['firmware']()
+    if tail:
+        values['piano-boot-args'] = tail
+    needle = "[adt.chosen.string]\n"
+    if needle not in text:
+        raise ValueError(f"missing {needle.strip()} section in {src}")
+    injected = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in values.items())
+    out = text.replace(needle, needle + injected, 1)
+    stage0 = cfg.get("boot", {}).get("stage0", {})
+    sdam_ppid = stage0.get("sdam_ppid")
+    sdam_offset = stage0.get("sdam_offset")
+    sdam_stage_offset = stage0.get("sdam_stage_offset")
+    sdam_trial_offset = stage0.get("sdam_trial_offset")
+    piano_boot_u64 = []
+    if sdam_ppid is not None:
+        piano_boot_u64.append(f"sdam-ppid = {sdam_ppid:#x}\n")
+    if sdam_offset is not None:
+        piano_boot_u64.append(f"sdam-offset = {sdam_offset:#x}\n")
+    if sdam_stage_offset is not None:
+        piano_boot_u64.append(f"sdam-stage-offset = {sdam_stage_offset:#x}\n")
+    if sdam_trial_offset is not None:
+        piano_boot_u64.append(f"sdam-trial-offset = {sdam_trial_offset:#x}\n")
+    if piano_boot_u64:
+        out = (
+            out.rstrip("\n")
+            + "\n\n[adt.chosen.piano-boot.u32]\ninstalled-os = 0\n"
+            + "\n[adt.chosen.piano-boot.u64]\n"
+            + "".join(piano_boot_u64)
+        )
+    dst.write_text(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("kc", "fd", "dtb", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--adt-tools", type=Path, default=ADT)
+    parser.add_argument("--board-config", type=Path)
+    parser.add_argument("--root-volume-uuid")
+    parser.add_argument("--abl-splash-region", action="store_true",
+                        help="Restore the stock splash reservation in the ABL DTB")
+    parser.add_argument("--esp-bundle", type=Path,
+                        help="write the payload separately for EFI/DARWIN/BOOT.BIN and package only shim + FD")
+    parser.add_argument("--boot-args")
+    parser.add_argument("--data-seed", type=Path)
+    parser.add_argument("--project-image", type=Path,
+                        help="packed project image; carried after the Data seed and mounted by the kernel (project-image=1)")
+    parser.add_argument("--trust-cache", type=Path)
+    parser.add_argument("--root-image", type=Path)
+    parser.add_argument("--trust-inventory", type=Path)
+    parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX",
+                        help="ECID in the device tree (default: a placeholder the loader replaces from the ESP)")
+    parser.add_argument("--shim", type=Path)
+    parser.add_argument("--board-dtb", type=Path)
+    args = parser.parse_args()
+    if args.shim and not args.esp_bundle:
+        parser.error("--shim requires the ESP layout")
+    if args.root_image and not args.root_volume_uuid:
+        parser.error("--root-image needs --root-volume-uuid: the kernel mounts that volume as root")
+    if args.data_seed and not (args.trust_inventory and args.root_image):
+        parser.error("Data payloads require --root-image and --trust-inventory from final APFS bytes")
+    if args.project_image and not args.data_seed:
+        parser.error("--project-image follows the Data seed in the bundle; supply --data-seed")
+    global BOARD, BASE_ARGS
+    config_path = (args.board_config or BOARD / "board.toml").resolve()
+    BOARD = config_path.parent
+    os.environ["BOARD"] = BOARD.name
+    dts_files = sorted(BOARD.glob("*.dts"))
+    if len(dts_files) != 1:
+        parser.error(f"{BOARD}: expected one .dts file")
+    board = tomllib.loads(config_path.read_text())
+    dts = board_dts(dts_files[0])
+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]
+    BASE_ARGS = f"-v pstore-console={config['ramoops_base'] + config['console_offset']:#x} pstore-console-size={config['console_size']:#x}"
+    if args.boot_args is None:
+        if args.data_seed and args.trust_cache:
+            args.boot_args = (BASE_ARGS + " sheng-smp=1 piano-reset-after=300 piano-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
+                              " offline-apfs-load=1 data-persist=2 rootauth=0 stdio-log=apfs_boot_util")
+        else:
+            args.boot_args = BASE_ARGS + " piano-reset-after=60"
+    if args.project_image and "project-image=1" not in args.boot_args.split():
+        args.boot_args += " project-image=1"
+    tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+    output = args.output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if args.esp_bundle and args.esp_bundle.resolve() == output:
+        parser.error("The bundle and Android boot image need distinct output paths")
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        work = Path(tmp)
+        device = work / "board"
+        for sub in ("tooling/adt", "dts", "configs"):
+            (device / sub).mkdir(parents=True)
+        generator = device / "tooling/adt/make-piano-adt.py"
+        src_gen = args.adt_tools / "make-piano-adt.py"
+        if not src_gen.is_file():
+            src_gen = args.adt_tools / "make-sm8750-adt.py"
+        shutil.copyfile(src_gen, generator)
+        try:
+            command, boot_args_tail = split_boot_args(args.boot_args)
+        except ValueError as err:
+            parser.error(str(err))
+        identity_path = work / "board-identity.toml"
+        persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
+        write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
+        (device / "board.toml").symlink_to(identity_path)
+        (device / "dts/piano.dts").write_text(dts)
+        (device / "configs/k27-gop-display.toml").symlink_to(BOARD / "gop.toml")
+        stage_adt_sources(work)
+        common = work / "UniXNU-sm8750-common"
+        common.mkdir()
+        (common / "dts").symlink_to(ADT / "dts")
+        tree = work / "piano.adt"
+        subprocess.run([sys.executable, generator, tree, "--identity", identity_path,
+                        *(["--dtb-in", args.board_dtb] if args.board_dtb else []),
+                        *(["--root-volume-uuid", args.root_volume_uuid] if args.root_volume_uuid else []),
+                        "--unique-chip-id", args.unique_chip_id, "--no-bt-address",
+                        *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
+                       check=True, env=dict(os.environ, UNIXNU_RESEARCH=str(work), PYTHONDONTWRITEBYTECODE="1"))
+        fields = [path.read_bytes() if path else b"" for path in (args.kc, tree, args.data_seed, args.trust_cache)]
+        if args.project_image:
+            # The loader hands the seed field to the block driver whole; the driver finds the second packed disk behind the first.
+            fields[2] += args.project_image.read_bytes()
+            if len(fields[2]) > 256 * 1024 * 1024:
+                parser.error(f"Data seed and project image together ({len(fields[2])} bytes) exceed the 256 MiB RAM disk field")
+        bundle = struct.pack("<4I1024s", *map(len, fields), command) + b"".join(fields)
+        fd = args.fd.read_bytes()
+        dtb = abl_dtb(args.dtb, work, args.abl_splash_region)
+        embedded = b"" if args.esp_bundle else bundle
+        prefix = args.shim.read_bytes() if args.shim else loader_shim(work, config, len(fd), len(embedded))
+        kernel_size = len(prefix) + len(fd) + len(embedded)
+        total = 4096 + (kernel_size + 4095 & ~4095) + (len(dtb) + 4095 & ~4095)
+        if total > 240 * 1024 * 1024:
+            parser.error(f"{total} bytes exceeds 240 MiB (shim {len(prefix)}, FD {len(fd)}, KC/ADT/seed/trust {list(map(len,fields))}, DTB {len(dtb)})")
+        candidate = work / "boot.img"
+        tools["write_v2"](candidate, prefix, fd + embedded, dtb)
+        if args.esp_bundle:
+            payload_path = work / "BOOT.BIN"
+            payload_path.write_bytes(bundle)
+        else:
+            payload_path = candidate
+        if args.data_seed:
+            sys.path.insert(0, str(ROOT / "image"))
+            from trust_gate import gate
+            inventory = json.loads(args.trust_inventory.read_text())
+            if not gate(inventory, args.root_image, args.data_seed, [payload_path], args.project_image):
+                raise SystemExit("Final Mach-O trust coverage failed")
+        if args.esp_bundle:
+            destination = args.esp_bundle.resolve()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+                temporary = Path(folder) / "BOOT.BIN"
+                temporary.write_bytes(bundle)
+                temporary.replace(destination)
+            print(f"{destination}: {len(bundle)} bytes at EFI/DARWIN/BOOT.BIN")
+        candidate.replace(output)
+        print(f"{output}: {total} bytes")
+if __name__ == "__main__":
+    if os.environ.get("PIANO_PRIVATE_BOOT") == "1":
+        os.umask(0o077)
+    main()

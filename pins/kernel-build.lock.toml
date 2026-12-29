@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[builder]
+url = "https://github.com/Droid-VM/macOS-DroidVM.git"
+commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
+
+# The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
+# of the file's SHA-256, so a changed recipe builds a new image. Change both together.
+[container]
+image = "piano-macos-build:72bd104aabefd5bd"
+
+[kdk]
+url = "https://download.developer.apple.com/Developer_Tools/Kernel_Debug_Kit_26.5.2_build_25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+filename = "Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+sha256 = "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab"
+
+[sdk]
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.5"
+directory = "iPhoneOS26.5.sdk"
+settings_sha256 = "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0"
+
+[mac_sdk]
+url = "https://developer.apple.com/download/all/?q=Xcode%2026.1"
+directory = "MacOSX26.1.sdk"
+settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
+
+[macos_system]
+# 26C62 System and Preboot Mach-O inventory, excluding the customizable Data volume.
+system_sha256 = "2bb59d256f20e3c9e073290069bd54c157e6f2980c5e763602fd95dfa39f9117"
+
+[desktop_collection]
+build = "26C62"
+member = "kernelcache.release.mac17j"
+sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+
+# The released Ubuntu setup boot image (Android v2). Its Linux Image and DTB start the RAM installer; the
+# DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a
+# version stay published.
+[linux_boot_piano]
+# boot/boot-ram-maintenance.img extracted from xiaomipad-8pro-mainline v1.6.7 piano-ubuntu-v1.6.7-boot.zip
+member = "boot/boot-ram-maintenance.img"
+filename = "piano-ubuntu-v1.6.7-maintenance-boot.img"
+sha256 = "bac4a188e9d15aa473921e6f8dd6674b128b7529068b601a6be7e113ddd86c87"
+tag = "piano-v1.6.7"
+image_sha256 = "47514577fe9de0346fcc5b1f1d8a949669ad46dad24727b84f43cd8557bbe66c"
+dtb_sha256 = "03e65ff6b191f4f9253f4412d1dd079eb2fc8fafd0c170de1891befc0689b25f"
+
+[linux_boot_piano.source]
+url = "https://codeload.github.com/yzddmr6/linux-sm8750/tar.gz/e87020348141086978e542fcd9661fbf4359e82a"
+filename = "linux-sm8750-e8702034.tar.gz"
+sha256 = "d8143abfab9b1c54f15e9faaa44f31b7da41dcbe51f5a88b519c86e11fbd55aa"
+release = "7.4.0-rc2-piano113"
+
+[linux_boot_piano.archive]
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-ubuntu-v1.6.7-boot.zip"
+filename = "piano-ubuntu-v1.6.7-boot.zip"
+sha256 = "1e14b0afbe35e693fcd7921c4de5e1f63a5232c2b692fc7fbe182a1931a9d679"
+
+# Offsets from the linked kernel collection base.
+[mac17j_segments]
+__TEXT = 0x4000
+__DATA_CONST = 0xdc4000
+__LASTDATA_CONST = 0xf3c000
+__TEXT_EXEC = 0x4a1c000
+__KLD = 0x54a8000
+__LAST = 0x54b8000
+__KLDDATA = 0x58b0000
+__DATA = 0x58b8000
+__BOOTDATA = 0x5a2c000
+__PRELINK_TEXT = 0x54c4000
+__PRELINK_DATA = 0x5b10000
+__PRELINK_INFO = 0x5b14000
+__PLK_TEXT_EXEC = 0x5b18000
+__PLK_DATA_CONST = 0x5b1c000
+__PLK_LLVM_COV = 0x5b20000
+__PLK_LINKEDIT = 0x5b24000
+__LINKINFO = 0x5d48000

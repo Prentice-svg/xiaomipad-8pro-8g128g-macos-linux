@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:39:37 +0800
+Subject: [PATCH] arm64: export serialized PMIC SDAM read/write helpers
+
+Provide sm8750_sdam_read8 and sm8750_sdam_write8 sharing sm8750_spmi_lock and cached APID mappings with sm8750_set_restart_reason and sm8750_rtc_set_calendar so native kexts can access SDAM2 without racing the SPMI arbiter.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index f87eb1e..3cd6fca 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1109,8 +1109,29 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
+ 
+-/* Commands on the SPMI channels this file uses (the restart reason, the RTC and its offset cell): one at a time. */
++/* Commands on the SPMI channels this file uses (the restart reason, the RTC, its offset cell and the boot mailbox): one at a time. */
+ static SIMPLE_LOCK_DECLARE(sm8750_spmi_lock, 0);
++#define SM8750_SDAM_CACHE_SLOTS 4u
++struct sm8750_sdam_cache_entry {
++	uint16_t ppid;
++	uint32_t apid;
++	volatile uint32_t *obsv;
++	volatile uint32_t *chnl;
++};
++static struct sm8750_sdam_cache_entry sm8750_sdam_cache[SM8750_SDAM_CACHE_SLOTS];
++
++static struct sm8750_sdam_cache_entry *
++sm8750_sdam_cache_find_locked(uint16_t ppid)
++{
++	for (uint32_t i = 0; i < SM8750_SDAM_CACHE_SLOTS; i++) {
++		if (sm8750_sdam_cache[i].ppid == ppid &&
++		    sm8750_sdam_cache[i].obsv != NULL &&
++		    sm8750_sdam_cache[i].chnl != NULL) {
++			return &sm8750_sdam_cache[i];
++		}
++	}
++	return NULL;
++}
+ 
+ static bool
+ sm8750_spmi_wait(volatile uint32_t *status)
+@@ -1125,35 +1146,180 @@ sm8750_spmi_wait(volatile uint32_t *status)
+ }
+ 
+ static int
+-sm8750_set_restart_reason(uint8_t reason, const char *who)
++sm8750_sdam_map(uint16_t ppid, volatile uint32_t **obsv_out, volatile uint32_t **chnl_out, uint32_t *apid_out)
+ {
++	if (ppid == 0) {
++		return -3;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	struct sm8750_sdam_cache_entry *hit = sm8750_sdam_cache_find_locked(ppid);
++	if (hit != NULL) {
++		*obsv_out = hit->obsv;
++		*chnl_out = hit->chnl;
++		if (apid_out != NULL) {
++			*apid_out = hit->apid;
++		}
++		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
++		return 0;
++	}
++	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++
+-	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+-	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
++	volatile uint32_t *core = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CORE, 0x3000, VM_WIMG_IO);
++	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CNFG, 0x1000, VM_WIMG_IO);
+ 	if (core == NULL || cnfg == NULL) {
++		if (core != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		}
++		if (cnfg != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
++		}
+ 		return -1;
+ 	}
+ 	uint32_t version = core[0], count = core[1] & 0x7ff;
+ 	if ((version >> 28) != 7 || count == 0 || count > 1024) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
+ 		return -2;
+ 	}
+ 	uint32_t apid = count;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map != 0 && ((map >> 8) & 0xfff) == SDAM_PPID && (cnfg[i] & 7) == 0) {
++		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (cnfg[i] & 7) == 0) {
+ 			apid = i;
+ 			break;
+ 		}
+ 	}
+ 	if (apid == count) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
+ 		return -3;
+ 	}
+-	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
++	vm_offset_t obsv_page = ml_io_map_unmappable((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000, VM_WIMG_IO);
+ 	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
+-	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
++	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CHNL + 0x1000ULL * apid, 0x1000, VM_WIMG_IO);
++	ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++	ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
+ 	if (obsv_page == 0 || chnl == NULL) {
++		if (obsv_page != 0) {
++			ml_io_unmap(obsv_page, 0x1000);
++		}
++		if (chnl != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++		}
+ 		return -4;
+ 	}
++
++	istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	struct sm8750_sdam_cache_entry *entry = sm8750_sdam_cache_find_locked(ppid);
++	bool inserted = false;
++	if (entry == NULL) {
++		for (uint32_t i = 0; i < SM8750_SDAM_CACHE_SLOTS; i++) {
++			if (sm8750_sdam_cache[i].ppid == 0) {
++				entry = &sm8750_sdam_cache[i];
++				entry->ppid = ppid;
++				entry->apid = apid;
++				entry->obsv = obsv;
++				entry->chnl = chnl;
++				inserted = true;
++				break;
++			}
++		}
++	}
++	if (entry == NULL) {
++		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
++		ml_io_unmap(obsv_page, 0x1000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++		return -9;
++	}
++	*obsv_out = entry->obsv;
++	*chnl_out = entry->chnl;
++	if (apid_out != NULL) {
++		*apid_out = entry->apid;
++	}
++	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++	if (!inserted) {
++		ml_io_unmap(obsv_page, 0x1000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++	}
++	return 0;
++}
++
++int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
++int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
++
++__attribute__((used)) int
++sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val)
++{
++	if (val == NULL) {
++		return -1;
++	}
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	int err = sm8750_sdam_map(ppid, &obsv, &chnl, NULL);
++	if (err != 0) {
++		return err;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++	bool ok = sm8750_spmi_wait(&obsv[2]);
++	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
++	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++	if (!ok) {
++		return -5;
++	}
++	*val = v;
++	return 0;
++}
++
++__attribute__((used)) int
++sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
++{
++	if (reg < 0x40u) {
++		return -1;
++	}
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	int err = sm8750_sdam_map(ppid, &obsv, &chnl, NULL);
++	if (err != 0) {
++		return err;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
++	chnl[4] = (uint32_t)val;
++	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
++	bool ok = sm8750_spmi_wait(&chnl[2]);
++	uint8_t rb = (uint8_t)~val;
++	if (ok) {
++		obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
++		ok = sm8750_spmi_wait(&obsv[2]);
++		if (ok) {
++			rb = (uint8_t)obsv[6];
++		}
++	}
++	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++	if (!ok) {
++		return -6;
++	}
++	return rb == val ? 0 : -7;
++}
++
++static int
++sm8750_set_restart_reason(uint8_t reason, const char *who)
++{
++	volatile uint32_t *obsv = NULL, *chnl = NULL;
++	uint32_t apid = 0;
++	int err = sm8750_sdam_map(SDAM_PPID, &obsv, &chnl, &apid);
++	if (err != 0) {
++		return err;
++	}
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!sm8750_spmi_wait(&obsv[2])) {

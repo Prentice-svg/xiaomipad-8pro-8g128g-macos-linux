@@ -1,0 +1,19 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Third-party notices
+
+The [PianoCamera subset](piano/ORIGIN.toml) from lenzhang/UniXNU-xiaomipad8pro at db63836ae7da5cd70731462f93905010d8fcd364 is GPL-2.0-or-later. `Sm8750CameraPiano.cpp` adapts upstream `package/PianoCamera/PianoCamera.cpp` together with its survey, power, bus, stream, ISP, autofocus, pixel and handover models and verified register tables (`piano/data/camera/`) into the `Sm8750Camera` kext for Xiaomi Pad 8 Pro (`piano`). `userland/camera-extension/` adapts upstream's CoreMediaIO camera extension (`tooling/camera/extension/`, `tooling/camera/CameraLiveIsp.h`, and `CameraIspPolish.h` at that pinned commit) as a LaunchDaemon under `_cmiodalassistants`. See [the upstream licence](piano/PianoCamera/LICENSE).
+
+The Xiaomi [sensor and D-PHY tables](piano/data/camera/README.md) are GPL-2.0-only, derived from yzddmr6/linux-sm8750 at `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`. The [data licence](piano/data/LICENSE) covers the three .tbl files. The metadata and generator are GPL-2.0-or-later. The host model also uses the existing BSD-2-Clause-Patent [shared command database reader](../../common/rpmh/CmdDb.h) via the local `piano/CmdDb.h` namespace bridge.
+
+The following adapted files originate from `https://github.com/lenzhang/UniXNU-xiaomipad8pro`, commit `751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb`, upstream path `package/PianoCamera`, under BSD-2-Clause-Patent, copyright (c) 2026 Leo Zhang:
+
+- `BitI2c.h`, `CameraHw.h`, `CameraIsp.h`, `CameraPlan.h`, `CameraPower.h`, `CameraRpmh.h`, `CameraSmmu.h`, `CameraSmmuWindow.h`, `CameraStream.h`, `CameraSurvey.h`, `CciMaster.h`, `Sm8750Camera.cpp`, `Sm8750CameraABI.h`, `tests/camera_host.cpp`.
+- At that upstream commit, the original build consumed `package/include/`, `package/PianoPower/SpmiObserver.h`, `package/PianoKeyboard/CmdDb.h`, and `tooling/k27/NativeKextGlue.cpp` (in this repository, shared headers live under `drivers/common/include/`, `drivers/soc/power/Sm8750Power/`, and `drivers/board/piano/keyboard/CmdDb.h`, and camera sources live under `drivers/soc/camera/`). Their original notices remain in those dependencies. Upstream `PianoMmVotes.h` used the multimedia vote storage provided by PianoA830; in this repository, `drivers/common/include/Sm8750MmVotes.h` replaces it with storage backed by `Sm8750Gpu`.
+
+The original BSD license is retained in `LICENSE`. Board configuration, sensor sequencing, SMMU synchronization, DMA validation, idle startup and client shutdown have been adapted.
+
+`SmartSensTables.h` contains register data from `drivers/media/i2c/sc1300cs.c` and `sc820cs.c` in `https://github.com/yzddmr6/linux-sm8750`, commit `658c139dd9f3f51acd019545febb65f7a7956be2`, under GPL-2.0-only. The original sources cite TheMojoMan/oneplus-erhai-linux commit `74ba8ddb4dc8fd930841b6802053b4362b59ce46`, Android bus captures, and copyright Qualcomm Innovation Center, Inc. `SmartSens.h` follows those drivers' control encoding and retains the MediaTek attribution for the vendor reference, commit `9c93b939b3198a82775bbe3fb74f6e647b533825` of `oppo-source/android_kernel_oppo_mt6835` (copyright 2015/2018 MediaTek Inc., GPL-2.0).
+
+`CameraTables.h` retains the 103-entry CSIPHY lane data from the pinned UniXNU `data/camera/csiphy-v2.4.tbl`. Its Linux source is `drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c` in yzddmr6/linux-sm8750 at 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01, as recorded in the top-level `NOTICE`. License: GPL-2.0-only; copyright (c) 2011–2015 The Linux Foundation and (c) 2016–2018 Linaro Ltd. The SmartSens reference Linux revision uses a different CSIPHY source without a `CAMSS_8750` initialization case; it is not claimed as the source of this lane table.
+
+New adapter and client files have their licenses declared individually. No Apple SDK, kernel collection or system-volume material is included.

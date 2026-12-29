@@ -1,0 +1,58 @@
+# Piano (Xiaomi Pad 8 Pro) kernel collection module list in provider/dependency order.
+# Runtime gates for hardware probing:
+#   NativeUfs        - native-ufs-root=1 (0/absent: observation-only, controller untouched)
+#   Sm8750Gpu        - sm8750-gpu=N (0/absent: probe() declines)
+#   Sm8750Video      - sm8750-video=0/absent declines the Iris probe, VT off by default
+#   Sm8750Camera    - sm8750-camera=1 surveys, 2 probes S5KJN1/OV32D40 IDs, 3 captures test frames, 5 serves live ABI v2 (CoreMediaIO), otherwise disabled
+#   Sm8750Torch     - sm8750-torch=1 surveys only, 2 enables administrator torch (<=100 mA) and hardware-timed flash pulse (<=400 mA, <=300 ms), otherwise disabled
+#   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
+#   PianoButtons     - piano-buttons=N (0/absent: probe() declines)
+#   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
+#   PianoIR          - piano-ir=1 reads TLMM and GCC once, otherwise disabled
+#   PianoTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
+#   Sm8750Dwc3       - sm8750-usb=N / sm8750-usb-net=1 (piano eUSB2 repeater + SDAM2 trace)
+#   Sm8750Wifi*      - WCN7860 PCIe WLAN + Ethernet + AirLink (waits for userland firmware loader)
+#   Sm8750Bluetooth  - sm8750-bt=N (WCN7860 UART14 + gngbtfw20.mbn / gngbtnv20.b2e via NativeUfs)
+#   PianoAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
+#   PianoAudio/Out   - provider PianoAdsp (piano FS19xx + VA DMIC)
+#   PianoPower/Pump  - provider PianoAdsp / PianoPower (piano BQ27Z561 RO + SC8541 RO)
+#   Sm8750Dp         - listens to USB-C events from PianoPower, no link or mux control
+#   PianoPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
+#   PianoBacklight   - piano-backlight=2 (other/absent: start() declines)
+#   PianoKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
+#   Sm8750Sensors    - sm8750-sensors=N (piano ADSP bank 3 + EFI/UniXNU/piano-sensors.pack)
+#   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 RO + TLMM GPIO61 orientation)
+ARMPlatformStandIn
+NativeUfs
+NativeRamBlock
+NativeGopDisplay
+SoftwareAES
+PianoBootMailbox
+Sm8750Gpu
+Sm8750Video
+Sm8750Camera
+Sm8750Torch
+Sm8750Dpu
+PianoButtons
+Sm8750Thermal
+PianoTouch
+PianoIR
+Sm8750Policy
+Sm8750Dwc3
+Sm8750Wifi
+Sm8750WifiEthernet
+Sm8750AirLink
+Sm8750Bluetooth
+PianoAdsp
+PianoAudio
+PianoAudioOutput
+PianoPower
+PianoPump
+PianoPenCharger
+PianoBacklight
+PianoKeyboard
+Sm8750Sensors
+Sm8750UsbHost
+Sm8750UsbHostStackA2
+Sm8750XhciHost
+Sm8750Dp
