@@ -13,6 +13,19 @@
 
 namespace goprefresh {
 
+constexpr bool allowDpuVsyncActivity(bool panelOff) { return !panelOff; }
+
+// The caller publishes power under this same lock. An off-gate lookup may
+// have started before blanking, so recheck after entering and hold through IO.
+template <class Enter, class Leave, class Send>
+inline void serializeVsync(bool activity, const bool &panelOff, Enter enter, Leave leave, Send send)
+{
+    enter();
+    if (!activity || allowDpuVsyncActivity(__atomic_load_n(&panelOff, __ATOMIC_ACQUIRE)))
+        send();
+    leave();
+}
+
 // IOMFB::RefreshTimingAttributes as 27.3's IOMobileFramebufferLegacy::get_timing_attributes_gated (0xfffffe000ac32880) fills it:
 // six 64-bit words, pairs of (32.32 fixed-point seconds, mach absolute time): the minimum interval, the maximum, the step.
 enum : unsigned { kMinFixed, kMinAbs, kMaxFixed, kMaxAbs, kStepFixed, kStepAbs, kWords };
@@ -26,7 +39,7 @@ constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
 // nsToAbs converts nanoseconds to mach absolute time. False without a rate.
 template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
 {
-    if (!hz)
+    if (hz < 30 || hz > 240)
         return false;
     const uint64_t fixed = periodFixed(hz), abs = nsToAbs(periodNs(hz));
     words[kMinFixed] = fixed;

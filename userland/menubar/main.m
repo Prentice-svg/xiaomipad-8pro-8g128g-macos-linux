@@ -94,7 +94,6 @@ static PianoStatusPrefs defaultStatusPrefs(void) {
     p.showPanelNetwork = YES;
     p.showPanelPower = YES;
     p.showPanelBootSwitch = YES;
-    p.expandAllDetails = NO;
     p.refreshIntervalSec = 2.0;
     return p;
 }
@@ -111,7 +110,6 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
         kPrefShowPanelNetwork:    @YES,
         kPrefShowPanelPower:      @YES,
         kPrefShowPanelBootSwitch: @YES,
-        kPrefExpandAllDetails:    @NO,
         kPrefRefreshIntervalSec:  @(2.0),
     };
 }
@@ -128,7 +126,6 @@ static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showPanelNetwork = [d boolForKey:kPrefShowPanelNetwork];
     p.showPanelPower = [d boolForKey:kPrefShowPanelPower];
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
-    p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
     p.refreshIntervalSec = piano_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
     return p;
 }
@@ -144,7 +141,6 @@ static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setBool:p.showPanelNetwork forKey:kPrefShowPanelNetwork];
     [d setBool:p.showPanelPower forKey:kPrefShowPanelPower];
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
-    [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
     [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
@@ -199,7 +195,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSTimer *_launchOpenTimer;
     unsigned _launchOpenStepsLeft;
     BOOL _launchOpenCustomize;
-    BOOL _launchOpenExpanded;
+    PianoPopoverTab _launchTab;
     NSTimer *_idleTimer;
     double _idleTimerInterval;
     NSTimer *_popoverTimer;
@@ -237,6 +233,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     _updater = [[PianoUpdateController alloc] initWithCurrentVersion:_appVersion];
     __weak typeof(self) weakSelf = self;
+    _updater.onRestartToUpdate = ^{
+        [weakSelf confirmAndSwitchTo:@"menu"];
+    };
     _updater.onStateChange = ^{
         [weakSelf refreshUpdateState];
     };
@@ -276,14 +275,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     BOOL openMenu = [defaults boolForKey:@"OpenMenuAtLaunch"];
     BOOL openCust = [defaults boolForKey:@"OpenCustomizeAtLaunch"];
     BOOL openExpanded = [defaults boolForKey:@"OpenExpandedAtLaunch"];
+    NSString *tab = ([defaults stringForKey:@"OpenTabAtLaunch"] ?: [defaults stringForKey:@"OpenTab"]).lowercaseString;
     BOOL openAbout = [defaults boolForKey:@"OpenAboutAtLaunch"];
     if (openAbout) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self showAbout:nil];
         });
-    } else if (openMenu || openCust || openExpanded) {
+    } else if (openMenu || openCust || openExpanded || tab.length) {
         _launchOpenCustomize = openCust;
-        _launchOpenExpanded = openExpanded;
+        _launchTab = [tab isEqual:@"power"] ? PianoPopoverTabPower :
+            ([tab isEqual:@"hardware"] || (!tab.length && openExpanded)) ? PianoPopoverTabHardware : PianoPopoverTabOverview;
         _launchOpenStepsLeft = 12;
         _launchOpenTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                             target:self
@@ -399,6 +400,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                          keyEquivalent:@""];
     _aboutMenuItem.target = self;
     [self.adminMenu addItem:_aboutMenuItem];
+    NSMenuItem *project = [[NSMenuItem alloc] initWithTitle:L(@"admin.project")
+        action:@selector(openProject:) keyEquivalent:@""];
+    project.target = self;
+    [self.adminMenu addItem:project];
 
     [self.adminMenu addItem:[NSMenuItem separatorItem]];
 
@@ -516,6 +521,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)applyMailbox:(NSDictionary *)snapshot epoch:(uint64_t)epoch request:(uint64_t)request {
     if ([self isSuspended] || !mailbox_current(epoch, request, _epoch, _mailboxGeneration)) return;
     _mailbox = snapshot;
+    NSString *pending = snapshot[@"pending-next"];
+    _updater.updateBootAvailable = snapshot && (!pending.length || [pending isEqual:@"menu"]);
     [_popoverController updateBootMailbox:snapshot];
 }
 
@@ -749,7 +756,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     uint64_t epoch = _epoch, generation = _intent.generation;
     uint64_t mailboxRequest = open ? ++_mailboxGeneration : 0;
     PianoStatusPrefs prefs = _prefs;
-    prefs.expandAllDetails = _popoverController.expandAllDetails;
+    // Hardware includes interface details even when Overview hides the network card.
+    if (open) prefs.showPanelNetwork = YES;
     double now = NSProcessInfo.processInfo.systemUptime;
     // Limited-power notifications can miss a raw reconnect under reserve.
     // The slowest selectable awake interval is also the hidden-power fallback.
@@ -758,10 +766,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _forcePower = NO;
     dispatch_async(_collector, ^{
         PianoMetricsCollector *metrics = self->_metrics;
-        BOOL compute = open && prefs.showPanelCompute;
-        PianoCpuSample cpu = compute || prefs.showCpu ? [metrics sampleCpu] : (PianoCpuSample){0};
-        PianoMemSample mem = compute || prefs.showMemory ? [metrics sampleMemory] : (PianoMemSample){0};
-        PianoNetSample net = (open && prefs.showPanelNetwork) || prefs.showBarNetwork
+        PianoCpuSample cpu = open || prefs.showCpu ? [metrics sampleCpu] : (PianoCpuSample){0};
+        PianoMemSample mem = open || prefs.showMemory ? [metrics sampleMemory] : (PianoMemSample){0};
+        PianoNetSample net = open || prefs.showBarNetwork
             ? [metrics sampleNetwork] : (PianoNetSample){0};
         PianoMenuDetails details = open ? [metrics sampleMenuDetailsForPrimaryInterface:net.primaryInterface
                                                                                  prefs:prefs] : (PianoMenuDetails){0};
@@ -829,6 +836,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [NSApp activateIgnoringOtherApps:YES];
     [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     [self.popover.contentViewController.view.window makeKeyWindow];
+    [self.popover.contentViewController.view.window makeFirstResponder:nil];
 }
 
 - (void)stepLaunchOpenPopover:(NSTimer *)timer {
@@ -856,9 +864,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     self.popover.behavior = NSPopoverBehaviorApplicationDefined;
     self.popover.animates = NO;
     (void)_popoverController.view;
-    if (_launchOpenExpanded) {
-        _popoverController.expandAllDetails = YES;
-    }
+    _popoverController.selectedTab = _launchTab;
     _popoverController.customizeMode = _launchOpenCustomize;
     if (!self.popover.shown) {
         [self presentPopoverRelativeToButton:btn];
@@ -944,6 +950,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self applyUpdatedPrefs:defs];
 }
 
+- (void)openProject:(id)sender {
+    (void)sender;
+    [self popoverRequestOpenProjectURL];
+}
+
 - (void)popoverRequestOpenProjectURL {
     NSURL *url = [NSURL URLWithString:kProjectURLString];
     if (url) [[NSWorkspace sharedWorkspace] openURL:url];
@@ -953,6 +964,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (self.popover.shown) {
         [self.popover performClose:nil];
     }
+    [self refreshPopoverBootSwitch];
     [_updater showChangelogPanel];
 }
 
@@ -1034,13 +1046,22 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     uint64_t epoch = _epoch;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = [NSString stringWithFormat:L(@"switch.confirmTitle"), localizedTargetName(target)];
-    alert.informativeText = L(@"switch.confirmBody");
+    BOOL update = [target isEqual:@"menu"];
+    NSString *version = _updater.latestAvailableVersion;
+    if (update && (!version || !_updater.updateBootAvailable)) return;
+    alert.messageText = update ? [NSString stringWithFormat:L(@"switch.updateTitle"), version]
+                               : [NSString stringWithFormat:L(@"switch.confirmTitle"), localizedTargetName(target)];
+    alert.informativeText = update ? [NSString stringWithFormat:@"%@\n\n%@", L(@"switch.updateSteps"), L(@"switch.confirmBody")]
+                                   : L(@"switch.confirmBody");
     [alert addButtonWithTitle:L(@"switch.confirmButton")];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
 
     [NSApp activateIgnoringOtherApps:YES];
     if ([alert runModal] != NSAlertFirstButtonReturn || epoch != _epoch || [self isSuspended]) return;
+    if (update && (![version isEqual:_updater.latestAvailableVersion] || !_updater.updateBootAvailable)) {
+        [self showSwitchError:L(@"switch.updateChanged")];
+        return;
+    }
     ++_mailboxGeneration;
     ActionTicket ticket = action_begin(&_bootGate, NSProcessInfo.processInfo.systemUptime);
     dispatch_async(_collector, ^{
@@ -1208,7 +1229,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--switch") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
-                fprintf(stderr, "PianoStatus: --switch requires <android|fastboot|none>\n");
+                fprintf(stderr, "PianoStatus: --switch requires <android|fastboot|menu|none>\n");
                 return 2;
             }
             target = argv[++i];
