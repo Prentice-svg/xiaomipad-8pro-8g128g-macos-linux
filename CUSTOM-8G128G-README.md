@@ -1,10 +1,10 @@
-# Xiaomi Pad 8 Pro (8GB / 128GB, `piano`) Native macOS 27.3 Custom Edition (`v2.0.8`)
+# Xiaomi Pad 8 Pro (8GB / 128GB, `piano`) Native macOS 27.3 Custom Edition (`v2.0.9`)
 
 本仓库基于 [`counhopig/xiaomipad-8pro-macos-linux`](https://github.com/counhopig/xiaomipad-8pro-macos-linux) 构建，针对 **小米平板 8 Pro（SM8750 / `piano`，8GB RAM / 128GB UFS，BOE `p81 35-02-0b` 面板，HyperOS `OS4.0.6.0`）** 进行了全链路深度定制与实机验证。
 
 ---
 
-## 核心改进与实机验证清单（`v2.0.8`）
+## 核心改进与实机验证清单（`v2.0.9`）
 
 1. **外接 Type-C → DisplayPort 4K 120Hz / 5K / DSC 1.2 / HBR3**
    - 移植 `Widebus (2px/clk)`、`VESA DSC 1.2 (dce_2)`、`HBR3 (8.1 Gbps/lane)`、`3nm PLL_IVCO (0x07)` 及 `mx.lvl` TURBO 供电投票（`sm8750_rpmh_proxy_arc`）。
@@ -21,6 +21,8 @@
    - 原地无损补建 `Apple_APFS_ISC` `iSCPreboot` 卷，消除 `apfs_boot_util` 30 秒超时等待；缩短 `UniXNU` 菜单超时至 `2s`；为 `WebKit.WebContent` / `EnhancedSecurity` / `CaptivePortal` 关闭 `GIGACAGE_ENABLED`；移植 GPU 唤醒防 `1100 MHz` 棘轮锁定修复（`A830Governor.h`）。
 7. **可逆软件更新与小红点开关（[scripts/piano-ota-control.sh](scripts/piano-ota-control.sh)）**
    - 支持一键禁用/恢复 macOS 后台 OTA 更新并清除“系统设置 / 程序坞”小红点（`disable` / `enable` / `clear-badge` / `status`）。
+8. **开启 `SC8541` 2:1 电荷泵快充（`piano-power-cp=1`）**
+   - 将 `piano-power-cp` 加入 DarwinBoot `CommandLine` 头部白名单并默认启用，支持标准 11V/5A PPS 直充（最高 ~45–50W）及并行 Buck。
 
 ---
 
