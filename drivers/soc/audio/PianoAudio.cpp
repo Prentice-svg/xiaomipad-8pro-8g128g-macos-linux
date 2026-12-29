@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One ADSP client services both directions and dispatches their independent graph and data replies.
+// One ADSP client services the speaker, the microphones and the external display and dispatches their graph and data replies.
 // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
@@ -13,20 +13,18 @@
 #include "Sm8750AudioState.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
+#include "Playback.h"
 #include "OutputVolume.h"
 #include "SpeakerRoute.h"
 #include "../../common/privilege/CallerPrivilege.h"
 #include "AudioSequence.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750AdspContract.h"
+#include "Sm8750DpClient.h"
 #include "Sm8750PowerContract.h"
 namespace {
 using namespace piano;
-// Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
-constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t), depth=4;
-constexpr unsigned queueSize=40, slots=16;
-// Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
-constexpr unsigned answerMs=5000, spfPauseMs=500;
+constexpr unsigned queueSize=40, spfPauseMs=500;
 constexpr const char *speakerRotationKey="piano-speaker-rotation";
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
@@ -40,29 +38,12 @@ uint64_t rxOversize;
 DspLink link;
 unsigned volume=100;
 uint32_t speakerDegrees;
-bool wakeup, requested, mute, available, inputAvailable, servicePublished;
+bool wakeup, mute, available, inputAvailable, servicePublished;
 // This predicate is shared with a free worker function, not IOService's PM state.
 bool gChannelRegistrationComplete;
-ArSpeakerPlan plan;
-ArSeq seq;
-ArPump pump;
 GprSpfProbe probe;
-uint64_t commandDeadline, probeDeadline, probeSentAt;
-unsigned generation, graphStarts, graphStops;
-bool started, cleaning, streaming, tdmClockHeld, acquiringHeldClock, releasingHeldClock;
+uint64_t probeDeadline, probeSentAt;
 DspSession dsp;
-GraphLeftovers leftovers;
-Amplifiers amps;
-Sm8750OutputSink outputSink;
-uint32_t playbackEpoch, openedEpoch, attemptedEpoch=~0u, failedEpoch;
-bool priming, primeHaveBase, readyNotified;
-uint64_t primeBaseHost, lastWriteDoneTime, periodTicks;
-struct PlaybackStats {
-    uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
-    uint32_t fifoMin, fifoMax;
-};
-PlaybackStats stats;
-uint64_t sessionIrqStart, sessionWakeStart, sessionFallbackStart;
 
 IOLock *loadLock() {
     return __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
@@ -93,7 +74,6 @@ IOService *finalizeStoppedLocked() {
     if(lifecycle.workerStarted() && !lifecycle.workerExited()) return nullptr;
     available=false;
     inputAvailable=false;
-    requested=false;
     channel=nullptr;
     gChannelRegistrationComplete=false;
     IOService *toRelease=lifecycle.takeRetained()?service:nullptr;
@@ -110,21 +90,6 @@ bool waitForWorkerExitLocked(IOLock *l, unsigned timeoutMs = 2000) {
             return lifecycle.workerExited();
     }
     return lifecycle.workerExited();
-}
-void setStreaming(bool on) {
-    IOLock *l=loadLock();
-    if(!l) return;
-    IOLockLock(l);
-    streaming=on;
-    IOLockUnlock(l);
-}
-Sm8750OutputSink snapshotSink() {
-    IOLock *l=loadLock();
-    if(!l) return {};
-    IOLockLock(l);
-    Sm8750OutputSink s=outputSink;
-    IOLockUnlock(l);
-    return s;
 }
 void linkState(void *,int state) {
     IOLock *l=loadLock();
@@ -145,32 +110,6 @@ void receive(void *,const uint8_t *data,uint32_t size) {
     if(size>GPR_MAX_PACKET) ++rxOversize;
     if(m) { m->size=size; m->rxTime=rxTime; memcpy(m->bytes,data,size); rx.commit(); }
     wakeLocked(l); IOLockUnlock(l);
-}
-void running(void *,int out,int input) {
-    IOLock *l=loadLock();
-    if(!l) return;
-    IOLockLock(l);
-    if(!lifecycle.acceptsRequests()) { IOLockUnlock(l); return; }
-    const bool wasOut=requested;
-    requested=out;
-    if(out && !wasOut) ++playbackEpoch;
-    pianocapture::requestLocked(input);
-    wakeLocked(l); IOLockUnlock(l);
-}
-unsigned play(void *,const int16_t *,unsigned count) {
-    IOLock *l=loadLock();
-    if(!l) return 0;
-    IOLockLock(l);
-    if(lifecycle.acceptsRequests() && requested) stats.droppedFrames+=count;
-    IOLockUnlock(l);
-    return 0;
-}
-void bindOutput(void *,const Sm8750OutputSink *sink) {
-    IOLock *l=loadLock();
-    if(!l) return;
-    IOLockLock(l);
-    if(lifecycle.acceptsRequests()) outputSink=sink?*sink:Sm8750OutputSink{};
-    IOLockUnlock(l);
 }
 void control(void *,int level,int muted) {
     IOLock *l=loadLock();
@@ -203,8 +142,6 @@ void inputControl(void *,int level,int muted) {
     if(lifecycle.acceptsRequests()) pianocapture::controlLocked(level,muted);
     IOLockUnlock(l);
 }
-const Sm8750PcmTransport transport={"Piano AudioReach",nullptr,periodFrames*depth,240u*4u,
-                                    running,play,capture,control,inputControl,bindOutput};
 
 void publishReady(IOService *svc,bool out,bool input) {
     IOLock *l=loadLock();
@@ -220,198 +157,246 @@ void publishReady(IOService *svc,bool out,bool input) {
     if(!servicePublished && (out || input)) { servicePublished=true; svc->registerService(); }
     svc->messageClients(kIOMessageServicePropertyChange);
 }
-void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
-    auto *dst=static_cast<int16_t *>(pcmAt(slot*periodBytes));
-    if(!pullNow) {
-        bzero(dst,periodBytes);
-        dmaClean(dst,periodBytes);
-        return;
-    }
-    // Expand stereo from the second half of this free slot. Both samples are read before each four-channel write.
-    auto *stereo=dst+2*periodFrames;
-    const Sm8750OutputSink sink=snapshotSink();
-    unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
-    if(n>periodFrames) n=periodFrames;
-    IOLock *l=loadLock();
-    IOLockLock(l);
-    const unsigned vol=volume;
-    const bool muted=mute;
-    ++stats.periods;
-    if(n<periodFrames) {
-        ++stats.zeroPadPeriods;
-        stats.missingFrames+=periodFrames-n;
-    }
-    IOLockUnlock(l);
-    const int32_t gain=muted?0:piano_output_volume_q15(int(vol));
-    const unsigned *route=piano_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
-    int16_t *out=dst;
-    for(unsigned j=0;j<n;++j) {
-        int left=piano_output_scale_sample(stereo[2*j],gain);
-        int right=piano_output_scale_sample(stereo[2*j+1],gain);
-        piano_speaker_frame(out,left,right,route);
-        out+=4;
-    }
-    if(n<periodFrames) bzero(out,(periodFrames-n)*8);
-    playbackFilter(dst,periodFrames);
-    dmaClean(pcmAt(slot*periodBytes),periodBytes);
-}
-void abortGraph(int error, bool disconnected) {
-    if(!started) return;
-    ar_seq_abort(&seq,error,disconnected);
-    setStreaming(false);
-}
+
+struct Env {
+    static constexpr uint32_t kIova=pcmIova;
+    static constexpr unsigned kWindow=pcmDirectionBytes;
+    static void lock() { IOLockLock(loadLock()); }
+    static void unlock() { IOLockUnlock(loadLock()); }
+    static void sleep(void *event) { IOLockSleep(loadLock(),event,THREAD_UNINT); }
+    static void wakeup(void *event) { IOLockWakeup(loadLock(),event,false); }
+    static int send(const uint8_t *bytes,unsigned size) { return sm8750_adsp_send(channel,bytes,size); }
+    static void property(const char *name,uint32_t value) { service->setProperty(name,value,32); }
+    static void property(const char *name,uint64_t value) { service->setProperty(name,value,64); }
+    static void property(const char *name,bool value) { service->setProperty(name,value?kOSBooleanTrue:kOSBooleanFalse); }
+    template<class... A> static void log(const char *format,A... a) { piano_log::logf("PianoAudio: ",format,a...); }
+    static void irqs(uint64_t (&counters)[3]) { piano_adsp_irq_counters(&counters[0],&counters[1],&counters[2]); }
+    static uint64_t nowUs() { return nowNs()/1000; }
+    static void *at(unsigned offset) { return pcmAt(offset); }
+    static void clean(void *address,unsigned bytes) { dmaClean(address,bytes); }
+};
+
 int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
 int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
-void notifyStopped() {
-    const Sm8750OutputSink sink=snapshotSink();
-    if(sink.stopped) sink.stopped(sink.context,1);
-}
-void speakerPlan() {
-    pump = {};
-    ar_speaker_defaults(&plan);
-    plan.buffer_phys=pcmIova;
-    plan.buffer_bytes=pcmDirectionBytes;
-    plan.amps_on=ampsOnJob; plan.amps_off=ampsOffJob;
-}
-// One build per open; a failed one is tried again at the next open.
-bool beginGraph(uint32_t epoch) {
-    attemptedEpoch=openedEpoch=epoch;
-    if(!preparePlaybackHardware()) {
-        IOLog("PianoAudio: playback hardware preparation failed\n");
-        service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
-        return false;
+struct Speaker {
+    static constexpr const char *kName="speaker", *kTag="", *kProperties="Playback";
+    static constexpr uint32_t kTokens=0, kPort=AR_PORT_DATA;
+    static constexpr unsigned kOffset=0;
+    Amplifiers amps;
+    bool clockHeld=false, acquiring=false, releasing=false;   // the TDM's clock at PRM
+
+    bool usable() const { return true; }
+    bool probe() {
+        if(amps.probeAtOpen()) {
+            amps.probed(ampsProbe());
+            service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+        }
+        return amps.ready;
     }
-    if(amps.probeAtOpen()) {
-        amps.probed(ampsProbe());
-        service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
-        if(!amps.ready) return false;
+    bool prepare() {
+        if(!preparePlaybackHardware()) {
+            IOLog("PianoAudio: playback hardware preparation failed\n");
+            service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
+            return false;
+        }
+        return probe();
     }
-    speakerPlan();
-    unsigned n;
-    if(leftovers.uncertain) {
-        auto *steps=ar_speaker_steps(&n);
-        ar_seq_init_cleanup(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan,leftovers.handle);
-        cleaning=true;
-        IOLog("PianoAudio: clearing the unconfirmed state of the last speaker graph before this open\n");
-    } else {
-        const bool holdClock=!sm8750power::llccIslandReady();
-        acquiringHeldClock=!tdmClockHeld && holdClock;
-        releasingHeldClock=tdmClockHeld && !holdClock;
-        auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
-        ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
-        cleaning=false;
+    void release() { releasePlaybackHardware(); }
+    void plan(ArPlaybackPlan &p) {
+        ar_speaker_defaults(&p);
+        p.sink_on=ampsOnJob; p.sink_off=ampsOffJob;
     }
-    piano_adsp_irq_counters(&sessionIrqStart,&sessionWakeStart,&sessionFallbackStart);
-    priming=false; primeHaveBase=false; readyNotified=false;
-    started=true; setStreaming(false);
-    return true;
-}
-void closeGraph(uint32_t currentEpoch) {
-    if(cleaning) {
-        leftovers.cleaned(seq);
-        tdmClockHeld=false; cleaning=false; started=false;
-        IOLog("PianoAudio: speaker cleanup %s, undo answers refused %u, unanswered %u\n",
-              leftovers.uncertain?"unconfirmed":"done",seq.undo_errors,seq.timeouts);
+    const ArStep *steps(bool cleanup,unsigned *count) {
+        if(cleanup) return ar_speaker_steps(count);
+        const bool hold=!sm8750power::llccIslandReady();
+        acquiring=!clockHeld && hold;
+        releasing=clockHeld && !hold;
+        return ar_speaker_steps_held(clockHeld?1:0,hold?1:0,count);
+    }
+    void closed(const ArSeq &seq,bool uncertain) {
+        if(acquiring && seq.done>=1 && !seq.dsp_down) {
+            clockHeld=true;
+            service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
+            IOLog("PianoAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
+        }
+        if(releasing && !seq.undo_errors && !seq.dsp_down) {
+            clockHeld=false;
+            service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanFalse);
+        }
+        acquiring=releasing=false;
+        amps.closed(seq);
+        if(uncertain) clockHeld=false;   // the cleanup at the next open releases it
+        if(!clockHeld) releasePlaybackHardware();
+    }
+    void cleaned() { clockHeld=false; }
+    void lost() { clockHeld=acquiring=releasing=false; }
+    void streamStarted() { playbackFilterReset(); }
+    unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
+        // The device's stereo goes into the slot's second half and is spread from the front: each frame is read before it is overwritten.
+        auto *dst=static_cast<int16_t *>(slot), *stereo=dst+2*periodFrames;
+        const unsigned pulled=sink.pull(sink.context,stereo,periodFrames,hostTime);
+        const unsigned n=pulled<periodFrames?pulled:periodFrames;
         IOLock *l=loadLock();
         IOLockLock(l);
-        const bool wanted=requested && playbackEpoch==openedEpoch;
+        const int32_t gain=mute?0:piano_output_volume_q15(int(volume));
         IOLockUnlock(l);
-        if(!leftovers.uncertain && wanted && beginGraph(openedEpoch)) return;
-        releasePlaybackHardware();
-        if(wanted) notifyStopped();
-        return;
+        const unsigned *route=piano_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
+        for(unsigned j=0;j<n;++j,dst+=4)
+            piano_speaker_frame(dst,piano_output_scale_sample(stereo[2*j],gain),piano_output_scale_sample(stereo[2*j+1],gain),route);
+        return n;
     }
-    if(acquiringHeldClock && seq.done>=1 && !seq.dsp_down) {
-        tdmClockHeld=true;
-        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
-        IOLog("PianoAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
+    void postFill(void *slot,unsigned frames) { playbackFilter(static_cast<int16_t *>(slot),frames); }
+};
+
+// What Sm8750Dp said last, under the lock.
+IOService *displayPort;
+IONotifier *dpNotifier;
+Sm8750DpSound sound;
+Sm8750PcmDisplay display;
+void askDisplayPort(Sm8750DpDisplayOp op,bool on);
+struct Display {
+    static constexpr const char *kName="display", *kTag="display ", *kProperties="DisplayPlayback";
+    static constexpr uint32_t kTokens=0x40000000, kPort=AR_PORT_DATA+2;
+    static constexpr unsigned kOffset=2*pcmDirectionBytes;
+    static_assert(kOffset+pcmDirectionBytes<=pcmBytes,"the display's window must be mapped");
+    bool asked=false;
+
+    bool usable() const { return sound==kSm8750DpSoundReady || sound==kSm8750DpSoundOn; }
+    bool prepare() { return preparePcmWindow(); }
+    void release() {}
+    void plan(ArPlaybackPlan &p) {
+        ar_display_defaults(&p);
+        p.owner=this; p.sink_on=linkOn; p.sink_off=linkOff;
     }
-    if(releasingHeldClock && !seq.undo_errors && !seq.dsp_down) {
-        tdmClockHeld=false;
-        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanFalse);
+    const ArStep *steps(bool,unsigned *count) { return ar_display_steps(count); }
+    void closed(const ArSeq &,bool) {}
+    void cleaned() {}
+    void lost() {}
+    void streamStarted() {}
+    // The DSP takes 24 bits at the bottom of 32, the HAL's are at the top.
+    unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
+        const unsigned pulled=sink.pull(sink.context,slot,periodFrames,hostTime);
+        const unsigned n=pulled<periodFrames?pulled:periodFrames;
+        auto *sample=static_cast<int32_t *>(slot);
+        for(unsigned i=0;i<2*n;++i) sample[i]>>=8;
+        return n;
     }
-    acquiringHeldClock=releasingHeldClock=false;
-    leftovers.closed(seq);
-    amps.closed(seq);
-    if(leftovers.uncertain) tdmClockHeld=false;   // the cleanup at the next open releases it
-    if(!tdmClockHeld) releasePlaybackHardware();
-    if(seq.state==ArSeqDown) {
-        ++graphStops;
-        service->setProperty("PlaybackGraphStops",graphStops,32);
-        service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
+    void postFill(void *,unsigned) {}
+private:
+    static Sm8750DpSound now() {
+        IOLock *l=loadLock();
+        IOLockLock(l);
+        const Sm8750DpSound s=sound;
+        IOLockUnlock(l);
+        return s;
     }
-    PlaybackStats snap;
+    // Pending until Sm8750Dp's thread has done it and said so.
+    static int linkOn(void *owner) {
+        auto *self=static_cast<Display *>(owner);
+        const Sm8750DpSound s=now();
+        if(s==kSm8750DpSoundOn) return 0;
+        if(s!=kSm8750DpSoundReady) return -1;
+        if(!self->asked) askDisplayPort(kSm8750DpSoundRun,self->asked=true);
+        return ArLocalPending;
+    }
+    static int linkOff(void *owner) {
+        auto *self=static_cast<Display *>(owner);
+        if(self->asked) askDisplayPort(kSm8750DpSoundRun,self->asked=false);
+        return now()==kSm8750DpSoundOn?ArLocalPending:0;
+    }
+};
+
+Playback<Env,Speaker> speakerPlayback;
+Playback<Env,Display> displayPlayback;
+
+void running(void *,int out,int input) {
     IOLock *l=loadLock();
+    if(!l) return;
     IOLockLock(l);
-    snap=stats;
-    stats={};
-    streaming=false;
-    IOLockUnlock(l);
-    service->setProperty("PlaybackLastPeriods",snap.periods,64);
-    service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
-    service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
-    service->setProperty("PlaybackLastDroppedFrames",snap.droppedFrames,64);
-    service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
-    service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
-    service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
-    service->setProperty("PlaybackUnconfirmedClose",leftovers.uncertain?kOSBooleanTrue:kOSBooleanFalse);
-    uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
-    piano_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
-    piano_log::logf("PianoAudio: ",
-          "playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
-          graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
-          (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
-          snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
-          (unsigned long long)(irqNow-sessionIrqStart),
-          (unsigned long long)(wakeNow-sessionWakeStart),
-          (unsigned long long)(fallbackNow-sessionFallbackStart));
-    IOLog("PianoAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
-          seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
-          graphStarts,graphStops);
-    // A stream that ran and then failed is rebuilt for the same open.
-    if(readyNotified && seq.error) attemptedEpoch=~0u;
-    const bool wakeStart=!readyNotified && openedEpoch==currentEpoch;
-    started=false; priming=false; readyNotified=false;
-    if(wakeStart) notifyStopped();
+    if(!lifecycle.acceptsRequests()) { IOLockUnlock(l); return; }
+    speakerPlayback.requestLocked(out);
+    pianocapture::requestLocked(input);
+    wakeLocked(l); IOLockUnlock(l);
 }
-void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
-    uint8_t packet[GPR_MAX_PACKET];
-    if(seq.state==ArSeqWaiting && now>=commandDeadline) ar_seq_timeout(&seq);
-    if(!cleaning && seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
-        ar_seq_stop(&seq); setStreaming(false);
+unsigned play(void *,const int16_t *,unsigned count) {
+    IOLock *l=loadLock();
+    if(!l) return 0;
+    IOLockLock(l);
+    if(lifecycle.acceptsRequests()) speakerPlayback.dropLocked(count);
+    IOLockUnlock(l);
+    return 0;
+}
+void bindOutput(void *,const Sm8750OutputSink *sink) {
+    IOLock *l=loadLock();
+    if(!l) return;
+    speakerPlayback.bind(sink);
+}
+const Sm8750PcmTransport transport={"Piano AudioReach",nullptr,periodFrames*depth,240u*4u,
+                                    running,play,capture,control,inputControl,bindOutput};
+void displayRunning(void *,int out,int) {
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsRequests()) { IOLockUnlock(l); return; }
+    displayPlayback.requestLocked(out);
+    wakeLocked(l); IOLockUnlock(l);
+}
+void bindDisplayOutput(void *,const Sm8750OutputSink *sink) {
+    IOLock *l=loadLock();
+    if(!l) return;
+    displayPlayback.bind(sink);
+}
+const Sm8750PcmTransport displayTransport={"Piano AudioReach DisplayPort",nullptr,periodFrames*depth,0,
+                                           displayRunning,nullptr,nullptr,nullptr,nullptr,bindDisplayOutput};
+
+// Sm8750Dp's thread. The link and its clock stay up until this returned: the DSP's graph closes first.
+void soundChanged(void *,Sm8750DpSound to,const Sm8750DpDisplay *shown) {
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    const bool was=sound!=kSm8750DpSoundNone, is=to!=kSm8750DpSoundNone;
+    sound=to;
+    if(is && !was && shown) {
+        ++display.generation;
+        display.product=shown->product;
+        display.serial=shown->serial;
+        strlcpy(display.vendor,shown->vendor,sizeof display.vendor);
+        strlcpy(display.name,shown->name,sizeof display.name);
     }
-    uint32_t n=allowCommand?ar_seq_next(&seq,packet,sizeof(packet)):0;
-    if(n) {
-        if(sm8750_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
-        commandDeadline=now+answerMs;
+    wakeLocked(l);
+    if(!displayPlayback.route.usable()) {
+        // Linux waits as long for its audio driver (dp_display.c, msm_dp_display_audio_notify_disable).
+        uint64_t deadline;
+        clock_interval_to_deadline(5000,kMillisecondScale,&deadline);
+        while(displayPlayback.open &&
+              IOLockSleepDeadline(l,&displayPlayback.open,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT) {}
     }
-    if(!cleaning && seq.state==ArSeqUp && !streaming && output) {
-        uint64_t address;
-        if(ar_dsp_address(pcmIova,plan.stream_id,&address) ||
-           ar_pump_init(&pump,address,seq.handle,AR_PORT_DATA,slots,periodBytes,depth,500)) {
-            abortGraph(ArSeqErrBuild,false); return;
-        }
-        pump.token_base=0x4000u+((generation-1)&0xffu)*slots;
-        playbackFilterReset();
-        priming=true; primeHaveBase=false; readyNotified=false;
-        setStreaming(true);
-        ++graphStarts;
-        service->setProperty("PlaybackGraphStarts",graphStarts,32);
-        IOLog("PianoAudio: speaker graph running, handle %#x, period %u frames, starts %u\n",
-              seq.handle,periodFrames,graphStarts);
+    IOService *svc=lifecycle.acceptsRequests()?service:nullptr;
+    if(svc) svc->retain();
+    IOLockUnlock(l);
+    if(svc) {
+        if(is!=was) svc->messageClients(kIOMessageServicePropertyChange);
+        svc->release();
     }
-    if(streaming) {
-        while(output) {
-            int slot=ar_pump_free_slot(&pump);
-            if(slot<0) break;
-            const bool pullNow=!priming && readyNotified && pump.returned>depth;
-            fill(slot,pullNow,lastWriteDoneTime);
-            n=ar_pump_write(&pump,packet,sizeof(packet),uint32_t(now));
-            if(!n || sm8750_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
-        }
-        if(ar_pump_check(&pump,uint32_t(now))) { abortGraph(ArSeqErrTimeout,false); return; }
+}
+void askDisplayPort(Sm8750DpDisplayOp op,bool on) {
+    if(!displayPort) return;
+    static constexpr Sm8750DpSoundClient client={soundChanged};
+    Sm8750DpDisplayRequest request={};
+    request.size=sizeof request;
+    request.version=kSm8750DpDisplayVersion;
+    request.op=op;
+    request.on=on;
+    request.soundClient=&client;
+    displayPort->callPlatformFunction(kSm8750DpDisplayFunction,false,&request,nullptr,nullptr,nullptr);
+}
+bool displayPortFound(void *,void *,IOService *found,IONotifier *) {
+    if(!displayPort) {
+        found->retain();
+        displayPort=found;
+        askDisplayPort(kSm8750DpAttachSound,false);
     }
-    if(seq.state==ArSeqDown || seq.state==ArSeqFailed) closeGraph(currentEpoch);
+    return true;
 }
 void packet(const Message &m) {
     if(probe.state!=SpfReady) {
@@ -429,40 +414,8 @@ void packet(const Message &m) {
     ArAnswer answer={};
     int kind=ar_parse(m.bytes,m.size,&answer);
     if(answer.src_domain!=GPR_DOMAIN_ADSP || answer.dst_domain!=GPR_DOMAIN_APPS) return;
-    if(started && seq.state==ArSeqWaiting && answer.token==seq.pending_token &&
-       answer.dst_port==seq.pending_port) ar_seq_receive(&seq,m.bytes,m.size);
-    if(streaming && answer.opcode==AR_OP_WRITE_DONE && answer.dst_port==AR_PORT_DATA &&
-       answer.token>=pump.token_base && answer.token-pump.token_base<slots) {
-        if(kind!=ArWriteDone || ar_pump_done(&pump,&answer)<0) abortGraph(ArSeqErrAnswer,false);
-        else {
-            const uint64_t nowUs=nowNs()/1000;
-            if(stats.lastReturnUs) {
-                const uint64_t gap=nowUs>stats.lastReturnUs?nowUs-stats.lastReturnUs:0;
-                if(gap>stats.maxReturnUs) stats.maxReturnUs=gap;
-            }
-            stats.lastReturnUs=nowUs;
-            lastWriteDoneTime=m.rxTime;
-            if(priming) {
-                const uint64_t base=m.rxTime-uint64_t(pump.returned)*periodTicks;
-                if(!primeHaveBase || int64_t(base-primeBaseHost)<0) {
-                    primeBaseHost=base; primeHaveBase=true;
-                }
-                if(pump.returned>=depth) {
-                    priming=false;
-                    const uint64_t anchor=primeBaseHost+uint64_t(depth)*periodTicks;
-                    IOLock *l=loadLock();
-                    IOLockLock(l);
-                    const bool active=requested && openedEpoch==playbackEpoch;
-                    const Sm8750OutputSink sink=outputSink;
-                    IOLockUnlock(l);
-                    if(active && sink.ready) {
-                        readyNotified=true;
-                        sink.ready(sink.context,anchor);
-                    }
-                }
-            }
-        }
-    }
+    speakerPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
+    displayPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
     pianocapture::packet(m.bytes,m.size,answer,kind);
 }
 void worker(void *,wait_result_t) {
@@ -487,7 +440,6 @@ void worker(void *,wait_result_t) {
         // If the waiter already timed out, this exiting worker completes finalization.
         available=false;
         inputAvailable=false;
-        requested=false;
         IOService *toRelease=lifecycle.finishWorkerExit()?finalizeStoppedLocked():nullptr;
         IOLockWakeup(l,&workerExitWait,false);
         IOLockUnlock(l);
@@ -497,6 +449,7 @@ void worker(void *,wait_result_t) {
     }
     IOLockUnlock(l);
     IOLog("PianoAudio: initialization gate released, channel registered=1\n");
+    uint64_t periodTicks=0;
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
     svc->setProperty("PlaybackStartupPhase","waiting for channel up");
     const bool captureResources=pianocapture::initialize(svc,l,ch,wake);
@@ -505,33 +458,28 @@ void worker(void *,wait_result_t) {
     Sm8750AdspHealth health={};
     for(;;) {
         Message m;
-        bool has,output;
+        bool has;
         DspLink seen;
-        uint32_t epoch;
         uint64_t dropped;
         IOLockLock(l);
         if(lifecycle.exitRequested()) {
             IOLockUnlock(l);
             pianocapture::disconnect(true);
             cancelHardwareJobs();
-            if(started) {
-                abortGraph(ArSeqErrDspDown,true);
-                ampsOff(nullptr);
-                releasePlaybackHardware();
-                started=false;
-            }
+            speakerPlayback.resetOnWorkerExit();
+            displayPlayback.resetOnWorkerExit();
+            ampsOff(nullptr);
             releaseAmpPreset();
             IOLockLock(l);
             available=false;
             inputAvailable=false;
-            requested=false;
             IOService *toRelease=lifecycle.finishWorkerExit()?finalizeStoppedLocked():nullptr;
             IOLockWakeup(l,&workerExitWait,false);
             IOLockUnlock(l);
             if(toRelease) toRelease->release();
             return;
         }
-        has=rx.pop(m); seen=link; output=requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
+        has=rx.pop(m); seen=link; dropped=rx.dropped+rxOversize;
         IOLockUnlock(l);
         if(dropped!=droppedSeen) {
             droppedSeen=dropped;
@@ -543,8 +491,8 @@ void worker(void *,wait_result_t) {
         if(events&DspSession::Lost) {
             IOLog("PianoAudio: DSP state lost (channel %s, fatal reports %u%s): graphs unwound, rebuilt on the next link\n",
                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
-            tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
-            if(started) abortGraph(ArSeqErrDspDown,true);
+            speakerPlayback.lost();
+            displayPlayback.lost();
             pianocapture::disconnect(true);
             svc->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
             svc->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
@@ -553,7 +501,8 @@ void worker(void *,wait_result_t) {
             IOLog("PianoAudio: adsp_apps link up: probing SPF\n");
             gpr_spf_init(&probe,GPR_PORT_APM,0);
             probeDeadline=0; spfAnnounced=false;
-            leftovers.reset();
+            speakerPlayback.back();
+            displayPlayback.back();
             pianocapture::reconnect();
             svc->setProperty("PlaybackStartupPhase","probing SPF");
         }
@@ -577,34 +526,24 @@ void worker(void *,wait_result_t) {
         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
             spfAnnounced=true;
             if(captureResources) svc->setProperty("CaptureStartupPhase","idle");
-            if(amps.probeAtOpen()) {
-                amps.probed(ampsProbe());
-                svc->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
-            }
+            const bool amplifiers=speakerPlayback.route.probe();
             svc->setProperty("PlaybackStartupPhase","ready");
-            IOLog("PianoAudio: AudioReach transports ready (amplifiers %s)\n",amps.ready?"ready":"probed again at the next open");
+            IOLog("PianoAudio: AudioReach transports ready (amplifiers %s)\n",amplifiers?"ready":"probed again at the next open");
         }
         const bool ready=!dsp.down && spfAnnounced;
-        if(ready && output && !started && attemptedEpoch!=epoch && !beginGraph(epoch)) {
-            releasePlaybackHardware();
-            failedEpoch=epoch;
-            notifyStopped();
-        }
-        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!pianocapture::commandPending(),epoch);
-        if(output && !started && !ready && failedEpoch!=epoch) {
-            failedEpoch=epoch;
-            notifyStopped();
-        }
+        speakerPlayback.run(now,ready,!pianocapture::commandPending() && !displayPlayback.commandPending(),periodTicks);
+        displayPlayback.run(now,ready,!pianocapture::commandPending() && !speakerPlayback.commandPending(),periodTicks);
         if(probe.state==SpfReady || pianocapture::active())
-            pianocapture::advance(now,!started || seq.state!=ArSeqWaiting);
+            pianocapture::advance(now,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
         publishReady(svc,ready,ready && pianocapture::usable());
         IOLockLock(l);
         // Run a pending new open after its previous graph has finished unwinding.
-        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
+        bool needStart=(available && (speakerPlayback.wantsStartLocked() || displayPlayback.wantsStartLocked())) ||
                        (inputAvailable && !pianocapture::active() && pianocapture::needsStartLocked());
         if(!wakeup && !rx.count && !needStart && !lifecycle.exitRequested()) {
-            if(started || pianocapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
-                const unsigned waitMs=(started||pianocapture::active())?10:100;
+            const bool active=speakerPlayback.active() || displayPlayback.active() || pianocapture::active();
+            if(active || (link.up && !dsp.down && probe.state!=SpfReady)) {
+                const unsigned waitMs=active?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
@@ -612,10 +551,9 @@ void worker(void *,wait_result_t) {
                 const uint64_t wokeAt=nowMs();
                 if(wokeAt>sleepStart+waitMs+1500) {
                     const uint64_t slept=wokeAt-sleepStart;
-                    if(commandDeadline) commandDeadline+=slept;
+                    speakerPlayback.slept(slept);
+                    displayPlayback.slept(slept);
                     if(probeDeadline) probeDeadline+=slept;
-                    for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
-                        if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(slept);
                 }
             } else IOLockSleep(l,&wakeup,THREAD_UNINT);
         }
@@ -630,7 +568,6 @@ void stopRuntime() {
     if(plan.clearReady) {
         available=false;
         inputAvailable=false;
-        requested=false;
         wakeLocked(l);
     }
     IOLockUnlock(l);
@@ -642,7 +579,6 @@ void stopRuntime() {
         lifecycle.requestWorkerExit();
         available=false;
         inputAvailable=false;
-        requested=false;
         IOLockWakeup(l,&gChannelRegistrationComplete,true);
         wakeLocked(l);
         if(waitForWorkerExitLocked(l)) {
@@ -668,6 +604,15 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
     const bool ready=lifecycle.hasActiveTransport(available,inputAvailable);
     IOLockUnlock(l);
     return ready?&transport:nullptr;
+}
+extern "C" const Sm8750PcmTransport *sm8750_pcm_display(Sm8750PcmDisplay *shown) {
+    IOLock *l=loadLock();
+    if(!l) return nullptr;
+    IOLockLock(l);
+    *shown=display;
+    const bool there=lifecycle.acceptsRequests() && sound!=kSm8750DpSoundNone;
+    IOLockUnlock(l);
+    return there?&displayTransport:nullptr;
 }
 class PianoAudio : public IOService {
     OSDeclareDefaultStructors(PianoAudio);
@@ -706,14 +651,14 @@ public:
         gChannelRegistrationComplete=false;
         rx={}; rxOversize=0;
         link={};
-        wakeup=requested=available=inputAvailable=servicePublished=false;
-        plan={}; seq={}; pump={}; ::probe={};
-        commandDeadline=probeDeadline=probeSentAt=0;
-        started=cleaning=streaming=tdmClockHeld=acquiringHeldClock=releasingHeldClock=false;
-        dsp={}; leftovers={}; amps={}; outputSink={};
-        playbackEpoch=openedEpoch=failedEpoch=0; attemptedEpoch=~0u;
-        priming=primeHaveBase=readyNotified=false;
-        stats={};
+        wakeup=available=inputAvailable=servicePublished=false;
+        ::probe={};
+        probeDeadline=probeSentAt=0;
+        dsp={};
+        speakerPlayback={};
+        displayPlayback={};
+        sound=kSm8750DpSoundNone;
+        display={};
         IOLockUnlock(l);
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
@@ -805,9 +750,15 @@ public:
         }
         IOLockWakeup(l,&gChannelRegistrationComplete,true);
         IOLockUnlock(l);
+        if(OSDictionary *match=serviceMatching(kSm8750DpClass)) {
+            dpNotifier=addMatchingNotification(gIOPublishNotification,match,displayPortFound,nullptr);
+            match->release();
+        }
         return true;
     }
     void stop(IOService *provider) override {
+        if(dpNotifier) { dpNotifier->remove(); dpNotifier=nullptr; }
+        OSSafeReleaseNULL(displayPort);
         stopRuntime();
         IOService::stop(provider);
     }

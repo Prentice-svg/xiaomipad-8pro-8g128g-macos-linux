@@ -97,7 +97,7 @@ void testBoardAndAudioReach() {
           le16(buf + off[0] + 20) == 1u && le16(buf + off[0] + 24) == 1u);
 
     // Piano 4-channel speaker MFC has no piano 4->8 CHMIXER block.
-    n = ar_config_speaker_mfc(buf, sizeof buf, AR_PORT_APM, 2, &slots4);
+    n = ar_config_playback_mfc(buf, sizeof buf, AR_PORT_APM, 2, &ar_speaker, &slots4);
     CHECK(n > 0 && walkBlocks(buf, n, iid, pid, off, sz, 8) == 1u);
     CHECK(iid[0] == AR_IID_SPK_MFC && pid[0] == 0x08001024u);
     CHECK(le32(buf + off[0]) == 48000u && le16(buf + off[0] + 4) == 32u && le16(buf + off[0] + 6) == 4u);
@@ -115,9 +115,9 @@ void testBoardAndAudioReach() {
     CHECK(clocks != nullptr && clockSteps == 3u);
 
     // Speaker plan defaults request 6.144 MHz bit clock and 4 TDM slots.
-    ArSpeakerPlan plan{};
+    ArPlaybackPlan plan{};
     ar_speaker_defaults(&plan);
-    CHECK(plan.slots.channels == 4u && plan.tdm.slots == 4u && plan.tdm.sync_mode == 1u && plan.tdm.data_delay == 1u);
+    CHECK(plan.device.channels == 4u && plan.tdm.slots == 4u && plan.tdm.sync_mode == 1u && plan.tdm.data_delay == 1u);
     unsigned spkSteps = 0;
     const ArStep *steps = ar_speaker_steps(&spkSteps);
     ArSeq seq{};
