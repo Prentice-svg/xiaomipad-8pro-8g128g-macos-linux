@@ -105,6 +105,32 @@ USERLAND_BOOT_PREFIXES = (
 # Reserve 128 bytes in DarwinBoot's 1024-byte CommandLine so unixnu.toml per-entry args always fit.
 COMMAND_LINE_HEAD_CAP = 896
 
+# Required tokens when packing a full persistent-data desktop image (prevents silent tail truncation
+# such as losing piano-boot-guard and hitting the 32s Gunyah watchdog bite).
+REQUIRED_PERSISTENT_BOOT_KEYS = (
+    "piano-boot-guard",
+    "piano-boot-guard-exec",
+    "piano-reset-to",
+    "sm8750-dpu",
+    "sm8750-sensors",
+    "piano-power-policy",
+    "sm8750-sleep-wake",
+)
+
+
+def validate_persistent_boot_args(text, require_full=True):
+    """Ensure full persistent-data desktop images keep the critical tail boot arguments."""
+    if not require_full:
+        return
+    present = {tok.split("=", 1)[0] for tok in text.split() if tok}
+    missing = [key for key in REQUIRED_PERSISTENT_BOOT_KEYS if key not in present]
+    if missing:
+        raise ValueError(
+            "persistent boot-args missing required key(s): "
+            + ", ".join(missing)
+            + " (pass --allow-minimal-boot-args only for deliberate bring-up/diagnostic images)"
+        )
+
 
 def split_boot_args(text):
     """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/piano-boot-args (<4096 B total).
@@ -205,6 +231,8 @@ def main():
     parser.add_argument("--esp-bundle", type=Path,
                         help="write the payload separately for EFI/DARWIN/BOOT.BIN and package only shim + FD")
     parser.add_argument("--boot-args")
+    parser.add_argument("--allow-minimal-boot-args", action="store_true",
+                        help="skip required persistent-data boot-args checks (bring-up/diagnostics only)")
     parser.add_argument("--data-seed", type=Path)
     parser.add_argument("--project-image", type=Path,
                         help="packed project image; carried after the Data seed and mounted by the kernel (project-image=1)")
@@ -264,6 +292,11 @@ def main():
             parser.error(str(err))
         identity_path = work / "board-identity.toml"
         persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
+        if persistent and args.data_seed and args.project_image:
+            try:
+                validate_persistent_boot_args(args.boot_args, require_full=not args.allow_minimal_boot_args)
+            except ValueError as err:
+                parser.error(str(err))
         write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
         (device / "board.toml").symlink_to(identity_path)
         (device / "dts/piano.dts").write_text(dts)
