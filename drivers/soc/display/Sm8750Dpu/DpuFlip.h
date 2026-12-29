@@ -214,7 +214,8 @@ inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t targetW, uint32
   const uint32_t w = r.sourceWidth ? r.sourceWidth : targetW, h = r.sourceHeight ? r.sourceHeight : targetH;
   if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
   else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
-  else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
+  else if (!w || !h || w > 8192 || h > 8192 || !scale::cropFits(r.sourceX, r.sourceY, w, h) ||
+           uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
   else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kSm8750DpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kSm8750DpuFlipAlign;
   if (n.result != kSm8750DpuFlipShown) return n;
@@ -792,12 +793,13 @@ class Flipper {
       hw.note("B1b: not flippable: %s", path.why);
       return false;
     }
-    scaleReady = path.count == 2 || path.count == 4;
+    scaleReady = path.count > 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
       scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
                    scale::capture(hw, kMdp + kPipes[ps.pipe].base, scaling[i], kPanelWidth, kPanelHeight);
     }
+    scaleReady = scaleReady && scale::coversPanel(scaling, path.count, kPanelWidth, kPanelHeight);
     ubwcReady = path.count > 0;
     for (unsigned i = 0; i < path.count; ++i) {
       plainRows[i].capture(hw, kMdp + kPipes[path.pipe[i].pipe].base);

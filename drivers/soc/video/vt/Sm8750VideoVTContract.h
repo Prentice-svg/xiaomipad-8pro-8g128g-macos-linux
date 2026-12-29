@@ -63,7 +63,9 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
                                  uint32_t codedHeight, uint32_t pixelFormat, uint32_t depth) {
   const int fmt = p.integer(pixelFormat);
   const zerocopy::DirectAttributes a = zerocopy::directAttributes(width, height, codedWidth, codedHeight, depth);
-  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(a.allocationBytes);
+  // CoreVideo allocates the larger of this and the size it computes from the planes.
+  // It puts the first plane a plane alignment behind the start.
+  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(int64_t(a.planeAlignment) + a.allocationBytes);
   const int iosurface = p.dict(&allocKey, &allocSize, 1);
   int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
                  p.string("BytesPerRowAlignment"), p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), 0, 0};
