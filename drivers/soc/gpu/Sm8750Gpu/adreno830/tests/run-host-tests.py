@@ -108,8 +108,9 @@ class Runner:
                     return None, result.stdout + result.stderr
                 objects.append(obj)
             std = '-std=c++23'
+            gc_flag = '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections'
             command = [*cxx(), std, *flags, '-pthread', '-DGPU_HOST_TEST', *includes, *cpp_sources, test, *objects,
-                       '-Wl,--gc-sections', '-o', binary]
+                       gc_flag, '-o', binary]
         result = run(command)
         if result.returncode:
             return None, result.stdout + result.stderr

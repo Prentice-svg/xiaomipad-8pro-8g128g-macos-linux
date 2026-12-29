@@ -78,6 +78,8 @@ enum {
     Sm8750RpmhLockStepUs = 10,
     Sm8750RpmhLockSteps = 200000,           /* 2 s */
     Sm8750RpmhLockOwnerGpu = 0x41383330,    /* 'A830' */
+    Sm8750RpmhLockOwnerCdsp = 0x43445350,   /* 'CDSP' */
+    Sm8750RpmhLockOwnerCpu = 0x43505500,    /* 'CPU' */
 
     /* votes, ARCHITECTURE 4.3.2-4.3.3 */
     Sm8750RpmhRetention = 0x10,             /* RPMH_REGULATOR_LEVEL_RETENTION: never an enable level (Linux rpmhpd.c) */
@@ -313,6 +315,7 @@ typedef struct Sm8750RpmhHost {
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */
     Sm8750RpmhResult last;                  /* its TCS evidence */
+    uint32_t cx_floor_hlvl, cx_want_hlvl;   /* CDSP PAS CX proxy floor and owner's desired level */
 } Sm8750RpmhHost;
 
 void Sm8750RpmhHostInit(Sm8750RpmhHost *host, const Sm8750RpmhIo *drv2, const Sm8750RpmhResources *res);
@@ -341,6 +344,17 @@ int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t mx_vlvl, uint32_t cx_
  * for every vote. The system suspend lowers them with it and puts back the levels it found. Sends nothing while the rails are not
  * held or when nothing changes; a failed send leaves the held levels as they were; a level past its table is Argument. */
 int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_hlvl);
+/* Hold CX at its highest level during CDSP PAS; release reinstates the owner's desired CX level. */
+int Sm8750RpmhHostCxProxy(Sm8750RpmhHost *host, int enabled);
+/* Runtime board-wide completion rule for direct active TCS polling (1 = IRQ_STATUS only, 0 = STATUS + CMD_STATUS). */
+void Sm8750RpmhSetIrqOnly(uint32_t irq_only);
+/* Shared DRV-2 BCM overlay votes for ADSP, CPU, and CDSP clients (NULL request withdraws the client's overlay). */
+int Sm8750RpmhAdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
+int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
+int Sm8750RpmhCdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
+    uint32_t mask_votes, Sm8750RpmhResult *result);
 
 #ifdef __cplusplus
 }

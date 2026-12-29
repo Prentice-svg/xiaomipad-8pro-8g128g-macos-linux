@@ -329,7 +329,7 @@ void scmUnlock(void *)
   sm8750_scm_kernel_give(&gScmShared);
   IOLockUnlock(gScmLock);
 }
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, scmNowUs, scmSleepUs, scmLock, scmUnlock, nullptr, nullptr};
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, scmNowUs, scmSleepUs, scmLock, scmUnlock, nullptr, nullptr, nullptr, nullptr};
 bool scmReady()
 {
   if (gScmReady) return true;

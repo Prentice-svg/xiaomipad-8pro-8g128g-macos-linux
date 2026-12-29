@@ -632,7 +632,7 @@ bool mapArena()
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
     return false;
   }
-  const char *which = pa == PS_ARENA_DEFAULT ? "the default, the CDSP carveout's sensors slice" : "named by sm8750-sensors-rpc-pa";
+  const char *which = pa == PS_ARENA_DEFAULT ? "the default, the camera carveout's sensors slice" : "named by sm8750-sensors-rpc-pa";
   if (gArgs.level < 2) {
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) acceptable, not mapped at level 1", (unsigned long long)pa,
              (unsigned long long)bytes, which);

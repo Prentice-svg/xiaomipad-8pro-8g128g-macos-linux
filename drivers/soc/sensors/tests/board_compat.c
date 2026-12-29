@@ -91,7 +91,7 @@ static void test_board_constants(void)
     assert(PS_STREAM_B == 0x1043u && PS_STREAM_B_MASK == 0x20u);
     assert(PS_SMMU_BASE == 0x15000000ull && PS_SMMU_BYTES == 0x100000ull);
     assert(PS_CDSP_BASE == SM8750_DSP_MEMORY_BASE && PS_CDSP_BYTES == SM8750_DSP_MEMORY_BYTES);
-    assert(PS_ARENA_DEFAULT == 0x9d200000ull);
+    assert(PS_ARENA_DEFAULT == 0x9b300000ull);
     assert(strcmp(PS_ACCEL_AXES, "a+y+x+z") == 0);
     assert(strcmp(PS_GLINK_CHANNEL, "fastrpcglink-apps-dsp") == 0);
     assert(PS_QMI_SNS == 0x190u);
@@ -104,7 +104,7 @@ static void test_arena_reserved(void)
     const char *why = NULL;
     assert(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && why == NULL);
     assert(ps_arena_check(SM8750_DSP_MEMORY_AUDIO, 0x1000, &why) != 0 && strstr(why, "audio slice") != NULL);
-    assert(ps_arena_check(SM8750_DSP_MEMORY_SPARE, 0x1000, &why) != 0 && strstr(why, "spare slice") != NULL);
+    assert(ps_arena_check(0x9d200000ull, 0x1000, &why) != 0 && strcmp(why, "cdsp") == 0);
     assert(ps_arena_check(0x9cb00000ull, 0x1000, &why) != 0 && strstr(why, "cvp") != NULL);
     assert(ps_arena_check(0x9c300000ull, 0x1000, &why) != 0 && strstr(why, "video") != NULL);
     assert(ps_arena_check(0x9ed80000ull, 0x1000, &why) != 0 && strstr(why, "q6-adsp-dtb") != NULL);

@@ -457,6 +457,8 @@ def run_group(name):
         bluetooth_driver()
     elif name in ('torch', 'dp', 'camera'):
         extra_driver(name)
+    elif name == 'npu':
+        run(sys.executable, DRIVERS / 'soc/npu/compile.py')
     else:
         raise ValueError(f'Unknown driver group: {name}')
 

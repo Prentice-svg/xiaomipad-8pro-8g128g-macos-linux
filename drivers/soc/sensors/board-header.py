@@ -25,9 +25,14 @@ def main(board, output):
     spec = tomllib.loads(board.read_text())
     sensors = spec["sensors"]
     ranges = sensors["reserved"]
-    cdsp = next(row for row in ranges if row[0] == "cdsp")
+    cam = next(row for row in ranges if row[0] == "camera")
+    cam2 = next(row for row in ranges if row[0] == "camera-2")
+    if cam2[1] != cam[1] + cam[2]:
+        raise ValueError("camera and camera-2 carveouts must be contiguous")
+    arena_base = cam[1]
+    arena_bytes = cam[2] + cam2[2]
     entries = [f"    {{0x{base:x}ull, 0x{size:x}ull, {json.dumps(name)}}}"
-               for name, base, size in ranges if name != "cdsp"]
+               for name, base, size in ranges if name not in ("camera", "camera-2")]
     bank = sensors["context_bank"]
     (sid_a, mask_a), (sid_b, mask_b) = sensors["stream_groups"]
     output.write_text("\n".join([
@@ -40,7 +45,7 @@ def main(board, output):
         f'#define PS_STREAM_B 0x{sid_b:x}u', f'#define PS_STREAM_B_MASK 0x{mask_b:x}u',
         f'#define PS_SMMU_BASE 0x{spec["audio"]["smmu"]:x}ull',
         f'#define PS_SMMU_BYTES 0x{spec["audio"]["smmu_size"]:x}ull',
-        f'#define PS_CDSP_BASE 0x{cdsp[1]:x}ull', f'#define PS_CDSP_BYTES 0x{cdsp[2]:x}ull',
+        f'#define PS_CDSP_BASE 0x{arena_base:x}ull', f'#define PS_CDSP_BYTES 0x{arena_bytes:x}ull',
         "#define PS_RESERVED_RANGES " + ", ".join(entries), ""]))
 
 

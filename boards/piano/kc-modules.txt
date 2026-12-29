@@ -56,3 +56,5 @@ Sm8750UsbHost
 Sm8750UsbHostStackA2
 Sm8750XhciHost
 Sm8750Dp
+PianoCdsp
+PianoFastrpc

@@ -69,8 +69,10 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "AdspHealth.h"
 #include "PianoAudioBoard.h"
 }
+#include "AdspIpcc.h"
 
 namespace {
+adspipcc::Core gIpccCore{};
 // IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
 constexpr uint32_t kIpccConfig = 0x08, kIpccClearOnRecvRd = 1u << 0;
 constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10;
@@ -392,20 +394,33 @@ void wake(uint32_t bits) {
 void ipccPrimaryIrq(void *) {
     if (!gIpcc.va) return;
     __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gIpccCore.entries, 1u, __ATOMIC_RELAXED);
     uint32_t bits = 0;
-    for (;;) {
+    uint32_t cdspBits = 0;
+    uint32_t cleared = 0;
+    for (; cleared < 32; ++cleared) {
         const uint32_t id = rd(gIpcc, kIpccRecvId);
         if (id == kIpccNone) break;
-        if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
-        else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
-        else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
-        else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
+        const uint32_t mapped = adspipcc::bitsFor(id);
+        if (mapped & adspipcc::kAdspEvents) bits |= (mapped & adspipcc::kAdspEvents);
+        else if (mapped == adspipcc::kCdspSmp2p) {
+            cdspBits |= mapped;
+            __atomic_fetch_add(&gIpccCore.cdspSmp2p, 1u, __ATOMIC_RELAXED);
+        } else if (mapped == adspipcc::kCdspGlink) {
+            cdspBits |= mapped;
+            __atomic_fetch_add(&gIpccCore.cdspGlink, 1u, __ATOMIC_RELAXED);
+        } else {
+            wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
+        }
         wr(gIpcc, kIpccRecvClear, id);
     }
+    if (cleared) __atomic_fetch_add(&gIpccCore.taken, 1u, __ATOMIC_RELEASE);
     if (bits) {
+        __atomic_fetch_add(&gIpccCore.adspTaken, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
         wake(bits);
     }
+    adspipcc::wakeCdsp(gIpccCore, cdspBits, true);
 }
 
 bool glinkRxPending() {
@@ -418,6 +433,7 @@ uint32_t pollHardware() {
     ++gObservePolls;
     traceConsume();
     uint32_t bits = 0;
+    uint32_t cdspBits = 0;
     if (gDoorbellsOn) {
         for (unsigned n = 0; n < 32; ++n) {
             const uint32_t id = rd(gIpcc, kIpccRecvId);
@@ -426,12 +442,13 @@ uint32_t pollHardware() {
             wr(gIpcc, kIpccRecvClear, id);
             ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
             ++gObserveClears; gObserveLastClear = id;
+            const uint32_t mapped = adspipcc::bitsFor(id);
             if (id == ipccId(kClientLpass, kSignalGlinkQmp)) traceBell(true, id);
-            if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
-            else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
-            else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            if (mapped & adspipcc::kAdspEvents) bits |= (mapped & adspipcc::kAdspEvents);
+            else if (mapped & adspipcc::kCdspEvents) cdspBits |= (mapped & adspipcc::kCdspEvents);
         }
         if (bits) __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
+        adspipcc::wakeCdsp(gIpccCore, cdspBits, false);
         if (glinkRxPending()) bits |= kEvGlink;
     }
     return bits;
@@ -626,7 +643,7 @@ void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODe
 SM8750_SCM_KERNEL_LOCK(gScmShared, Sm8750ScmTagPower, "Sm8750Power");
 void scmLock(void *) {IOLockLock(gScmLock); sm8750_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {sm8750_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr};
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, nullptr, nullptr};
 // A secure call with a line before it (and a moment for the console) and one after it: a call the secure world does not return from
 // leaves the first line last in the log.
 template <typename F> bool secure(const char *what, F call) {
@@ -1077,6 +1094,7 @@ bool enableDoorbells() {
     for (unsigned i = 0; i < 3; ++i) ipccWrite(kIpccRecvEnable, enable[i], kNames[i]);
     gObserveEnabled = 7; // only records the existing three enable strobes, never a mask readback
     gDoorbellsOn = true;
+    adspipcc::setLive(gIpccCore, true);
     piano_adsp_publish_irq(true, kIpccSpi);
     return true;
 }
@@ -1620,6 +1638,21 @@ extern "C" void sm8750_adsp_status(Sm8750AdspStatus *out) {
     out->scm_x1 = gScmX1;
     sm8750_qrtr_counters(&out->qrtr_stage, &out->qrtr_requests, &out->qrtr_answers, &out->qrtr_services);
     strlcpy(out->text, gText, sizeof out->text);
+}
+
+extern "C" void piano_adsp_ipcc_set_cdsp_handler(adspipcc::CdspHandler handler) {
+    gIpccCore.cdsp.set(handler);
+    if (!handler) {
+        while (gIpccCore.cdsp.busy()) IOSleep(1);
+    }
+}
+
+extern "C" bool piano_adsp_ipcc_cdsp_irq_live() {
+    return adspipcc::lineLive(gIpccCore);
+}
+
+extern "C" void piano_adsp_ipcc_cdsp_stats(adspipcc::CdspStats *out) {
+    if (out) *out = adspipcc::cdspStats(gIpccCore);
 }
 
 extern "C" const char *sm8750_adsp_stage_name(int stage) {

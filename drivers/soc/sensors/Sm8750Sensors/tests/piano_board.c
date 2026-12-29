@@ -815,17 +815,17 @@ static void health_arena(void)
     d = sensors_dsp_of(&h);
     CHECK(sg_observe(&g, &d, 80002) == SG_WAIT && g.reason == SG_REASON_FATAL && !sg_serve_files(&g));
     const char *why = NULL;
-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+    // the default: the sensors' slice of the camera carveouts (camera@9b300000), leaving cdsp@9d200000 whole for PianoCdsp
+    CHECK(PS_ARENA_DEFAULT == 0x9b300000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
     CHECK(SM8750_DSP_MEMORY_SENSORS + SM8750_DSP_MEMORY_SENSORS_BYTES == SM8750_DSP_MEMORY_AUDIO);
-    CHECK(SM8750_DSP_MEMORY_AUDIO + SM8750_DSP_MEMORY_AUDIO_BYTES == SM8750_DSP_MEMORY_SPARE);
-    CHECK(SM8750_DSP_MEMORY_SPARE + SM8750_DSP_MEMORY_SPARE_BYTES == SM8750_DSP_MEMORY_BASE + SM8750_DSP_MEMORY_BYTES);
+    CHECK(SM8750_DSP_MEMORY_AUDIO + SM8750_DSP_MEMORY_AUDIO_BYTES + SM8750_DSP_MEMORY_SPARE_BYTES ==
+          SM8750_DSP_MEMORY_BASE + SM8750_DSP_MEMORY_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
-    CHECK(ps_arena_check(SM8750_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
+    CHECK(ps_arena_check(0x9d200000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "cdsp"));
     // the users named in the task: the console mailbox, the GPU's ZAP, Sm8750Video, the ADSP's carveouts
     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "cvp"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below the default
+    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below cdsp
     CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "gpu-micro-code"));
     CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "video"));
     CHECK(ps_arena_check(0xb8200000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
@@ -841,7 +841,7 @@ static void health_arena(void)
     CHECK(ps_arena_check(0xf3900000ull, SSR_ARENA_BYTES, &why) && strstr(why, "trust-ui-vm"));
     CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
     CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
-    CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
+    CHECK(ps_arena_check(0x9d200000ull, 0x1000, &why) && !strcmp(why, "cdsp"));
     CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
     CHECK(ps_arena_check(0xb8300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default

@@ -541,6 +541,8 @@ extern "C" void adreno830_board_hang_snapshot(const A830HangSnapshot *s)
 // ops->lock/unlock, after/before its SCM mutex) and once around the ZAP's PAS 13 sequence (init_image .. auth_and_reset).
 extern "C" volatile uint32_t sm8750_scm_owner;
 volatile uint32_t sm8750_scm_owner = 0;
+extern "C" volatile uint32_t sm8750_aoss_qmp_owner;
+volatile uint32_t sm8750_aoss_qmp_owner = 0;
 namespace {
 SM8750_SCM_KERNEL_LOCK(gScmLock, Sm8750ScmTagA830, "Sm8750Gpu");
 }  // namespace

@@ -59,8 +59,9 @@ enum {
     SM8750_MM_VIDEO = 0,                       // clients
     SM8750_MM_CAMERA = 1,
     SM8750_MM_DISPLAY = 2,                     // reserved
-    SM8750_MM_DP = 3,                         // reserved
-    SM8750_MM_CLIENTS = 4,
+    SM8750_MM_DP = 3,                         // Sm8750Dp
+    SM8750_MM_CDSP = 4,                       // PianoCdsp PAS proxy need on MXC
+    SM8750_MM_CLIENTS = 5,
     SM8750_MM_WORDS = 32,
 };
 enum {
@@ -77,11 +78,11 @@ static inline uint32_t sm8750_mm_bcm_x(uint32_t w) { return (w >> 14) & 0x3fffu;
 static inline uint32_t sm8750_mm_bcm_y(uint32_t w) { return w & 0x3fffu; }
 
 // Word indexes.
-static inline unsigned sm8750_mm_need_index(unsigned r, unsigned c) { return 4u * r + c; }
-static inline unsigned sm8750_mm_floor_index(unsigned r) { return 12u + r; }
-static inline unsigned sm8750_mm_sent_index(unsigned r) { return 16u + r; }
-enum { SM8750_MM_FLOOR0 = 12, SM8750_MM_SENT0 = 16, SM8750_MM_SENT_VALID = 20, SM8750_MM_UPDATES = 21, SM8750_MM_TRANSACTIONS = 22,
-       SM8750_MM_LAST_ERROR = 23, SM8750_MM_LAST_TAG = 24 };
+static inline unsigned sm8750_mm_need_index(unsigned r, unsigned c) { return SM8750_MM_CLIENTS * r + c; }
+static inline unsigned sm8750_mm_floor_index(unsigned r) { return 15u + r; }
+static inline unsigned sm8750_mm_sent_index(unsigned r) { return 18u + r; }
+enum { SM8750_MM_FLOOR0 = 15, SM8750_MM_SENT0 = 18, SM8750_MM_SENT_VALID = 21, SM8750_MM_UPDATES = 22, SM8750_MM_TRANSACTIONS = 23,
+       SM8750_MM_LAST_ERROR = 24, SM8750_MM_LAST_TAG = 25 };
 
 enum {
     Sm8750MmOk = 0,

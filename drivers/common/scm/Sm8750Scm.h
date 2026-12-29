@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef SM8750_SCM_H
 #define SM8750_SCM_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -91,6 +92,15 @@ enum {
     Sm8750ScmHistoryDepth = 8,
 };
 
+/* Events of the optional log op: non-fatal layer diagnostics, called without sleeping (the SCM lock may be held). */
+#define SM8750_SCM_EVENT_STALL "interrupted-stall"       /* r: interrupted, session, resume_min_us, resume_max_us, calls */
+#define SM8750_SCM_EVENT_WAITQ_CTX "waitq-bad-context"   /* r: x0=2, x1, x2, wq_ctx, call_ctx */
+#define SM8750_SCM_EVENT_WAITQ_STALL "waitq-stall"
+
+struct Sm8750SmcResult;
+enum { SM8750_SCM_EVENT_LINE_MAX = 172 };
+size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const struct Sm8750SmcResult *r);
+
 typedef struct {
     void *cookie;
     /* One SMC: regs[0..7] hold x0..x7 on entry and on return. Nonzero only if the call could not be issued
@@ -106,6 +116,9 @@ typedef struct {
      * (assert_wait_timeout + thread_block / thread_wakeup). A lost wakeup only costs one timeout slice. */
     void (*wait)(void *cookie, const void *event, uint32_t timeout_us);
     void (*wake)(void *cookie, const void *event);
+    /* Optional diagnostics and liveness hooks (trailing fields keep existing 8-field initialisers valid). */
+    void (*log)(void *cookie, const char *event, const struct Sm8750SmcResult *r);
+    void (*alive)(void *cookie);
 } Sm8750ScmOps;
 
 typedef enum {
@@ -120,7 +133,7 @@ typedef enum {
 } Sm8750ScmStatus;
 
 /* Outcome of one request; kept for the status block (x0/x1/calls/wq of the S2 and S7 rows). */
-typedef struct {
+typedef struct Sm8750SmcResult {
     uint32_t fid, arginfo;
     uint64_t args[4];
     int64_t x0;                 /* final status from the secure world */
@@ -132,6 +145,11 @@ typedef struct {
     uint32_t wq_ctx, call_ctx;  /* the last WAITQ_SLEEP's contexts */
     uint32_t elapsed_us;
     int32_t status;             /* Sm8750ScmStatus */
+    uint64_t session;           /* last x6 session token returned on INTERRUPTED */
+    uint32_t resume_min_us;
+    uint32_t resume_max_us;
+    uint32_t waitq_age_us;
+    uint32_t waitq_polls;
 } Sm8750SmcResult;
 
 /* Probe bits (Sm8750ScmProbeGpu). */
@@ -169,6 +187,11 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out);
+/* SMC64 with 5..10 arguments: regs[0..2] are direct; regs[3] is the
+ * physical address of seven u64 slots holding args[3..9]. The caller keeps
+ * the cleaned, contiguous buffer alive through any WAITQ continuation. */
+Sm8750ScmStatus Sm8750ScmCallIndirect(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t regs[4],
+                                      Sm8750SmcResult *out);
 /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                   Sm8750SmcResult *out);

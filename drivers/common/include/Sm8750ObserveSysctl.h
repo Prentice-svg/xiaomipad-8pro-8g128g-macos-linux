@@ -23,6 +23,16 @@ template <class Fill> int readOnly(struct sysctl_req *req, Fill fill) {
     IOFreeData(buffer, capacity);
     return error;
 }
+/* World-readable variant of readOnly(): no credential check and no allocation. */
+template <size_t Capacity, class Fill> int readPublic(struct sysctl_req *req, Fill fill) {
+    if (req->newptr) return EPERM;
+    if (!req->oldptr) return SYSCTL_OUT(req, nullptr, Capacity);
+    char buffer[Capacity];
+    Text text = {buffer, Capacity};
+    fill(text);
+    const size_t used = text.truncated ? Capacity - 1 : text.used;
+    return SYSCTL_OUT(req, buffer, used + 1);
+}
 inline void registerReadOnly(struct sysctl_oid &oid, const char *name, int selector,
                             int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *)) {
     oid.oid_parent = &sysctl__machdep_children;
@@ -30,6 +40,16 @@ inline void registerReadOnly(struct sysctl_oid &oid, const char *name, int selec
     oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
     oid.oid_name = name; oid.oid_arg2 = selector; oid.oid_handler = handler;
     oid.oid_fmt = "A"; oid.oid_descr = "Root-only passive sens-trace2 snapshot (no hardware writes)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+inline void registerReadOnlyPublic(struct sysctl_oid &oid, const char *name, int selector,
+                                   int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *)) {
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2 | CTLFLAG_ANYBODY);
+    oid.oid_name = name; oid.oid_arg2 = selector; oid.oid_handler = handler;
+    oid.oid_fmt = "A"; oid.oid_descr = "World-readable passive status line (no hardware writes)";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
 }

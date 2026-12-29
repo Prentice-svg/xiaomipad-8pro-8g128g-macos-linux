@@ -1198,7 +1198,7 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
     if(!d->scm_mutex)d->scm_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     /* Every SMC of the boot (this stage, the ZAP of S7, the SMMU aperture) goes through this table; the trace wraps it. */
     d->scm_ops={nullptr,traceAllowed && os().smc?scmTraceSmc:os().smc,scmNow,scmSleep,d->scm_mutex?scmLock:nullptr,
-                d->scm_mutex?scmUnlock:nullptr,scmWait,scmWake};
+                d->scm_mutex?scmUnlock:nullptr,scmWait,scmWake,nullptr,nullptr};
     Sm8750ScmInit(&d->scm,&d->scm_ops);
     /* The TZ wait-queue interrupt before the first SMC (4.12.2, optional: without it GET_WQ_CTX is polled every 1 ms). */
     adreno830_status_step(A830S2StepWaitq);
@@ -2650,4 +2650,10 @@ extern "C" void piano_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_
     }
     if(rpmh_state)*rpmh_state=rpmh;
     if(gx_pwr_clk)*gx_pwr_clk=gx;
+}
+
+extern "C" int adreno830_cdsp_cx_proxy(int enabled)
+{
+    if(!g830.host.res || !(g830.host.held & Sm8750RpmhHeldRails))return Sm8750RpmhNoData;
+    return Sm8750RpmhHostCxProxy(&g830.host,enabled);
 }

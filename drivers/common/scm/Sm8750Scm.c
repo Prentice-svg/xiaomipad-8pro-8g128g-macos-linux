@@ -2,6 +2,116 @@
 #include "Sm8750Scm.h"
 #include <stddef.h>
 
+int snprintf(char *buf, size_t size, const char *format, ...);
+int strcmp(const char *left, const char *right);
+
+enum { SCM_TOKEN_BUDGET = 144, SCM_TOKEN_MAX = 64 };
+
+typedef struct {
+    char *buf;
+    size_t size;
+    size_t total;
+    const char *event;
+    unsigned parts, total_parts;
+    int emit;
+    size_t line_len;
+    char line[SCM_TOKEN_BUDGET + 1];
+} ScmPack;
+
+static void scm_out(ScmPack *p, const char *text, size_t bytes)
+{
+    if (!p->emit) return;
+    for (size_t i = 0; i < bytes; ++i) {
+        if (p->buf && p->total + 1 < p->size) p->buf[p->total] = text[i];
+        p->total++;
+    }
+    if (p->buf && p->size) p->buf[p->total < p->size ? p->total : p->size - 1] = 0;
+}
+
+static void scm_flush(ScmPack *p)
+{
+    if (!p->line_len) return;
+    p->parts++;
+    if (p->emit) {
+        if (p->parts > 1) scm_out(p, "\n", 1);
+        char tag[64];
+        const int n = snprintf(tag, sizeof tag, "smc: %s %u/%u: ", p->event, p->parts, p->total_parts);
+        if (n > 0) scm_out(p, tag, (size_t)n < sizeof tag ? (size_t)n : sizeof tag - 1);
+        scm_out(p, p->line, p->line_len);
+    }
+    p->line_len = 0;
+}
+
+static void scm_token(ScmPack *p, const char *tok, size_t n)
+{
+    if (p->line_len && p->line_len + 1 + n > SCM_TOKEN_BUDGET) scm_flush(p);
+    const size_t sep = p->line_len ? 1 : 0;
+    if (p->emit) {
+        size_t at = p->line_len;
+        if (sep) p->line[at++] = ' ';
+        for (size_t i = 0; i < n; ++i) p->line[at + i] = tok[i];
+        p->line[at + n] = 0;
+    }
+    p->line_len += sep + n;
+}
+
+static void scm_tokens(ScmPack *p, const Sm8750SmcResult *r)
+{
+    char tok[SCM_TOKEN_MAX];
+    int n;
+    n = snprintf(tok, sizeof tok, "x0 %lld", (long long)r->x0);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "x1 %#llx", (unsigned long long)r->x1);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "x2 %#llx", (unsigned long long)r->x2);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "wq_ctx %#x", (unsigned)r->wq_ctx);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "call_ctx %#x", (unsigned)r->call_ctx);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "status %d", (int)r->status);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "calls %u", r->calls);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "interrupted %u", r->interrupted);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "session %#llx", (unsigned long long)r->session);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "min_us %u", r->resume_min_us);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "max_us %u", r->resume_max_us);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    if (!strcmp(p->event, SM8750_SCM_EVENT_WAITQ_STALL)) {
+        n = snprintf(tok, sizeof tok, "age_us %u", r->waitq_age_us);
+        if (n > 0) scm_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "polls %u", r->waitq_polls);
+        if (n > 0) scm_token(p, tok, (size_t)n);
+    }
+}
+
+size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const Sm8750SmcResult *r)
+{
+    if (!buf || !size)
+        return 0;
+    if (!event || !r) {
+        buf[0] = 0;
+        return 0;
+    }
+    ScmPack p = {0};
+    p.event = event;
+    scm_tokens(&p, r);
+    scm_flush(&p);
+    p.buf = buf;
+    p.size = size;
+    p.total = 0;
+    p.total_parts = p.parts;
+    p.parts = 0;
+    p.emit = 1;
+    scm_tokens(&p, r);
+    scm_flush(&p);
+    return p.total;
+}
+
 /* Request policy: when is x0/x1 a success. */
 typedef enum {
     NeedX0,                 /* qcom_scm_call(..., NULL) */
@@ -166,8 +276,11 @@ static Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750
         r->waitq++;
         r->wq_ctx = (uint32_t)regs[1];
         r->call_ctx = (uint32_t)regs[2];
-        if (r->wq_ctx >= Sm8750ScmWaitqContexts)
+        if (r->wq_ctx >= Sm8750ScmWaitqContexts) {
+            if (scm->ops->log)
+                scm->ops->log(scm->ops->cookie, SM8750_SCM_EVENT_WAITQ_CTX, r);
             return Sm8750ScmWaitqError;
+        }
         if ((s = wait_wq(scm, r->wq_ctx, seen, r, deadline)))
             return s;
         const uint64_t resume[8] = {SM8750_SCM_WAITQ_RESUME, SM8750_SCM_ARGS(1, 0, 0, 0, 0), r->call_ctx};
@@ -201,17 +314,18 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
 }
 
 /* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
-static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
-                               Sm8750SmcResult *out, Policy policy)
+static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                                    Sm8750SmcResult *out, Policy policy, int indirect)
 {
     Sm8750SmcResult local, *r = out ? out : &local;
     const unsigned count = arginfo & 0xf;
     *r = (Sm8750SmcResult){.fid = fid, .arginfo = arginfo};
-    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > 4 || (count && !args)) {
+    const int count_ok = indirect ? count > 4 && count <= 10 && args && args[3] && !(args[3] & 7) : count <= 4;
+    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || !count_ok || (count && !args)) {
         r->status = Sm8750ScmArgument;
         return Sm8750ScmArgument;
     }
-    for (unsigned i = 0; i < count; i++)
+    for (unsigned i = 0; i < (indirect ? 4 : count); i++)
         r->args[i] = args[i];
     const Sm8750ScmOps *ops = scm->ops;
     const uint64_t start = ops->now_us(ops->cookie);
@@ -238,6 +352,12 @@ static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, c
     return s;
 }
 
+static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out, Policy policy)
+{
+    return request_regs(scm, fid, arginfo, args, out, policy, 0);
+}
+
 void Sm8750ScmInit(Sm8750Scm *scm, const Sm8750ScmOps *ops)
 {
     if (!scm)
@@ -257,6 +377,12 @@ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, co
                               Sm8750SmcResult *out)
 {
     return request(scm, fid, arginfo, args, out, NeedX0);
+}
+
+Sm8750ScmStatus Sm8750ScmCallIndirect(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t regs[4],
+                                      Sm8750SmcResult *out)
+{
+    return request_regs(scm, fid, arginfo, regs, out, NeedX0AndX1, 1);
 }
 
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],

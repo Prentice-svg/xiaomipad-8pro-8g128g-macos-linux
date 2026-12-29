@@ -16,7 +16,7 @@ extern "C" {
 #define QCOM_GLINK_MAX_LOCAL_INTENTS 24u
 #define QCOM_GLINK_NAME 32u
 #define QCOM_GLINK_FEATURE_INTENT_REUSE 1u
-#define QCOM_GLINK_MAX_PENDING_OPENS 4u     /* the remote's opens of channels nobody registered yet (UniXNU-piano addition) */
+#define QCOM_GLINK_MAX_PENDING_OPENS 8u     /* pending registrations, including the CDSP's five startup channels */
 #define QCOM_GLINK_DYNAMIC_INTENT_MAX (64u * 1024u)
 #define QCOM_GLINK_DYNAMIC_TOTAL_MAX (256u * 1024u)
 
@@ -119,6 +119,9 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t in
 int qcom_glink_poll(QcomGlink *g);
 /* Queues one message on an open channel (single chunk, up to the remote intent size). */
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
+/* Unregisters the local client and its intents. With notify set, queue CLOSE
+ * first and return Again while the FIFO has no room. */
+int qcom_glink_unregister(QcomGlink *g, QcomGlinkChannel *channel, int notify);
 
 /* FIFO primitives, exposed for the tests. */
 uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f);

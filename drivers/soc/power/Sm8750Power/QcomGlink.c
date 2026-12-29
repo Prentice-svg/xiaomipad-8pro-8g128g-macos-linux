@@ -218,6 +218,23 @@ static void reset_channel(QcomGlink *g, QcomGlinkChannel *c)
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
+int qcom_glink_unregister(QcomGlink *g, QcomGlinkChannel *c, int notify)
+{
+    if (!c || !c->used) return QcomGlinkNotOpen;
+    const int rc = notify && !g->broken && c->open_sent == 1 ?
+                   command(g, QCOM_GLINK_CLOSE, c->lcid, 0) : QcomGlinkOk;
+    if (notify && g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+    if (rc) return rc;
+    if (g->reply_due && g->reply_cid == c->lcid) {
+        g->reply_due = 0;
+        g->reply_offer = 0;
+    }
+    if (c->client.state) c->client.state(c->context, c, 0);
+    reset_channel(g, c);
+    c->used = 0;
+    return QcomGlinkOk;
+}
+
 static int return_intent(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
 {
     const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
@@ -437,9 +454,13 @@ static int receive_one(QcomGlink *g)
             g->pending[slot].rcid = (uint16_t)param1;
             for (unsigned b = 0; b < QCOM_GLINK_NAME; ++b) g->pending[slot].name[b] = name[b];
         } else {
-            if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
-            if (c->remote_open) reset_channel(g, c);
+            /* Keep the live state while the ACK waits for TX room. A repeated OPEN
+             * for the same peer ID is a retry of that half of the handshake. */
             if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
+            if (c->remote_open && c->rcid != param1) {
+                if (c->up && c->client.state) c->client.state(c->context, c, 0);
+                reset_channel(g, c);
+            }
             c->rcid = param1;
             c->remote_open = 1;
         }

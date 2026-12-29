@@ -6,7 +6,9 @@
 const PsRange ps_reserved[] = {
     PS_RESERVED_RANGES,
     {SM8750_DSP_MEMORY_AUDIO, SM8750_DSP_MEMORY_AUDIO_BYTES, "audio slice"},
+#if SM8750_DSP_MEMORY_SPARE_BYTES
     {SM8750_DSP_MEMORY_SPARE, SM8750_DSP_MEMORY_SPARE_BYTES, "spare slice"},
+#endif
 };
 const unsigned ps_reserved_count = sizeof ps_reserved / sizeof ps_reserved[0];
 

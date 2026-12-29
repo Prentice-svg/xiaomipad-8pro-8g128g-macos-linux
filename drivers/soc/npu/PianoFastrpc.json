@@ -1,0 +1,29 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU contributors",
+  "name": "PianoFastrpc",
+  "bundle": "org.piano.driver.PianoFastrpc",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoFastrpc/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.piano.driver.NativeUfs": "1.0.0",
+    "org.piano.driver.PianoAdsp": "1.0.0",
+    "org.piano.driver.PianoCdsp": "1.0.0"
+  },
+  "personalities": {
+    "PianoFastrpc": {
+      "CFBundleIdentifier": "org.piano.driver.PianoFastrpc",
+      "IOClass": "PianoFastrpc",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 40,
+      "IOMatchCategory": "PianoFastrpc"
+    }
+  }
+}

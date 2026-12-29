@@ -133,7 +133,7 @@ static void model_wake(void *cookie, const void *event)
 }
 
 static const Sm8750ScmOps ops_template = {NULL, model_smc, model_now, model_sleep, model_lock, model_unlock, model_wait,
-                                          model_wake};
+                                          model_wake, NULL, NULL};
 
 static Sm8750Scm *g_other;
 
@@ -608,7 +608,7 @@ int main(void)
         static Sm8750Scm other;
         static Sm8750ScmOps other_ops;
         m = reset(&model);
-        other_ops = (Sm8750ScmOps){m, model_smc, model_now, model_sleep, NULL, NULL, NULL, NULL};
+        other_ops = (Sm8750ScmOps){m, model_smc, model_now, model_sleep, NULL, NULL, NULL, NULL, NULL, NULL};
         Sm8750ScmInit(&other, &other_ops);
         g_other = &other;
         answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0)->during = irq_other;
