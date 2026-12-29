@@ -391,6 +391,7 @@ private:
     bool isExternal() const { return fOutput == kSm8750DpuExternal; }
     static inline NativeGopDisplay *sDisplays[2] = {};
     Sm8750DpDisplay fExternal = {};
+    gopexternal::FlipRetryGuard fExternalFlipGuard{};
     bool fPlugged = false;
     IOService *fDisplayPort = nullptr;
     IONotifier *fDisplayPortFound = nullptr;
@@ -896,8 +897,10 @@ void NativeGopDisplay::unplugged(void *context)
 
 void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
 {
-    if (!fPlugged) {
+    const gopexternal::PlugSync sync = gopexternal::plugSync(fPlugged, fExternal, display);
+    if (sync == gopexternal::PlugSync::FirstPlug) {
         fExternal = display;
+        fExternalFlipGuard.reset();
         const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
         setExternalMode_gated(mode);
         if (!createDisplayAttributes())
@@ -906,6 +909,16 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
                mode.timing.width, mode.timing.height, fRefreshHz);
+    } else if (sync == gopexternal::PlugSync::ReconcileMode) {
+        fExternal = display;
+        fExternalFlipGuard.reset();
+        const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
+        setExternalMode_gated(mode);
+        (void)createDisplayAttributes();
+        (void)publishMode(mode.id);
+        (void)iomfbSetDisplayRefreshProperties(this);
+        GOPLOG("external display: reconciled mode to %ux%u at %u Hz (id %u)\n",
+               mode.timing.width, mode.timing.height, fRefreshHz, mode.id);
     }
     Job job;
     if (fPipe.currentJob(&job)) {
@@ -920,7 +933,8 @@ void NativeGopDisplay::unplug_gated()
     if (!fPlugged)
         return;
     fPlugged = false;
-    fHwVsyncLive = false;
+    fExternalFlipGuard.reset();
+    __atomic_store_n(&fHwVsyncLive, false, __ATOMIC_RELEASE);
     hotPlug_notify(0);
     swap_begin_gated();
     for (const void *&surface : fPipe.layers.surface) {
@@ -3242,7 +3256,12 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
                 setProperty("frames-flipped", fPresentedFlips, 64);
             }
         }
-        *settled = gopexternal::settled(base != nullptr, request.result);
+        bool abandoned = false;
+        *settled = fExternalFlipGuard.settled(base != nullptr, request.result, &abandoned);
+        if (abandoned) {
+            GOPLOG("external display: abandoned flip after %u consecutive size mismatches\n",
+                   gopexternal::FlipRetryGuard::kMaxSizeRefusals);
+        }
     }
     __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
 }
@@ -4369,7 +4388,10 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
             return kIOReturnBadArgument;
         if (mode == &fExternal.modes[fExternal.current])
             return publishMode(timingID);
+        fExternalFlipGuard.reset();
+        __atomic_store_n(&fHwVsyncLive, false, __ATOMIC_RELEASE);
         setExternalMode_gated(*mode);
+        swap_begin_gated();
         askDisplayPort(kSm8750DpSelect);
     } else {
         if (timingID == fTimingID)
