@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad-8pro-macos-linux contributors <noreply@example.invalid>
+Date: Wed, 30 Dec 2026 15:08:00 +0800
+Subject: [PATCH] iokit/pm: instant sleep cancel and darkwake wake-time update
+
+Adapt instant sleep cancellation and kernel-priority WillPowerOn ordering
+from Snapdragon8Elite-Hackintosh k273/0032 to the sm8750_* s2idle hooks:
+- IOPMrootDomain::systemDidNotSleep updates gIOLastWakeAbsTime.
+- IOPMrootDomain tracks whether kNotifyPriority actually dispatched
+  kIOMessageSystemWillSleep before masking kSystemMessageClientKernel in
+  tellChangeUp(ON_STATE).
+- IOPMrootDomain::callPlatformFunction("sm8750-sleep-cancel") aborts an
+  in-flight pre-sleep/darkwake Software/Idle transition on gIOPMWorkLoop
+  when sm8750_s2idle_cancel() returns 2 (window not yet frozen).
+- IOService::handleCancelIdlePowerDown stops the ack timer and clears
+  pending client responses immediately so hung daemons do not stall
+  cancellation.
+---
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3954,6 +3954,9 @@
+ 	preventTransitionToUserActive(false);
+ 	IOService::setAdvisoryTickleEnable( true );
+ 	idleSleepRevertible = true;
++	clock_get_uptime(&gIOLastWakeAbsTime);
++	IOLog("IOPMrootDomain: systemDidNotSleep updated gIOLastWakeAbsTime=%llu\n",
++	    (unsigned long long) gIOLastWakeAbsTime);
+ 
+ 	// After idle revert and cancel, send a did-change message to powerd
+ 	// to balance the previous will-change message. Kernel clients do not
+@@ -4013,6 +4016,8 @@
+ // type to the client or application being notified.
+ //******************************************************************************
+ 
++static bool gSm8750ToldKernelWillSleep = false;
++
+ void
+ IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+ {
+@@ -4033,23 +4038,18 @@
+ 			NULL, NULL, NULL);
+ 
+ 		if (getPowerState() == ON_STATE) {
+-			// Sleep was cancelled by idle cancel or revert
+-			if (!CAP_CURRENT(kIOPMSystemCapabilityGraphics)) {
+-				// rdar://problem/50363791
+-				// If system is in dark wake and sleep is cancelled, do not
+-				// send SystemWillPowerOn/HasPoweredOn messages to kernel
+-				// priority clients. They haven't yet seen a SystemWillSleep
+-				// message before the cancellation. So make sure the kernel
+-				// client bit is cleared in _systemMessageClientMask before
+-				// invoking the tellClients() below. This bit may have been
+-				// set by handleOurPowerChangeStart() anticipating a successful
+-				// sleep and setting the filter mask ahead of time allows the
+-				// SystemWillSleep message to go through.
++			// Sleep was cancelled by idle cancel or revert. Only mask out kernel
++			// priority clients if tellChangeDown2 has NOT already dispatched
++			// kIOMessageSystemWillSleep to them (rdar://problem/50363791).
++			if (!gSm8750ToldKernelWillSleep) {
+ 				_systemMessageClientMask &= ~kSystemMessageClientKernel;
+ 			}
++			gSm8750ToldKernelWillSleep = false;
+ 
+ 			systemDidNotSleep();
+ 			tellClients( kIOMessageSystemWillPowerOn );
++		} else {
++			gSm8750ToldKernelWillSleep = false;
+ 		}
+ 
+ 		tracePoint( kIOPMTracePointWakeApplications );
+@@ -6750,6 +6750,7 @@
+ 		// Beginning of a system sleep transition.
+ 		// Cancellation is still possible.
+ 		tracePoint( kIOPMTracePointSleepStarted );
++		gSm8750ToldKernelWillSleep = false;
+ 
+ 		_systemMessageClientMask = kSystemMessageClientAll;
+ 		if ((_currentCapability & kIOPMSystemCapabilityGraphics) == 0) {
+@@ -7651,6 +7652,10 @@
+ 
+ 		// Check sleep/wake message ordering
+ 		if (allow) {
++			if (context->notifyType == kNotifyPriority &&
++			    context->messageType == kIOMessageSystemWillSleep) {
++				gSm8750ToldKernelWillSleep = true;
++			}
+ 			if (context->messageType == kIOMessageSystemWillSleep ||
+ 			    context->messageType == kIOMessageSystemWillPowerOn ||
+ 			    context->messageType == kIOMessageSystemHasPoweredOn) {
+@@ -10060,7 +10065,31 @@
+ 		switch (sm8750_s2idle_cancel((const char *) param1, (const char *) param2)) {
+ 		case 0: return kIOReturnSuccess;
+ 		case 1: return kIOReturnUnsupported;
+-		case 2: return kIOReturnNotReady;
++		case 2:
++			if (!gIOPMWorkLoop) {
++				return kIOReturnNotReady;
++			}
++			return gIOPMWorkLoop->runActionBlock(^IOReturn (void) {
++				if (sm8750_sleep_enabled() &&
++				    (_systemTransitionType == kSystemTransitionSleep ||
++				     (_systemTransitionType == kSystemTransitionCapability &&
++				      (_pendingCapability & kIOPMSystemCapabilityGraphics) == 0) ||
++				     systemDarkWake ||
++				     !CAP_CURRENT(kIOPMSystemCapabilityGraphics)) &&
++				    (lastSleepReason == kIOPMSleepReasonSoftware ||
++				     lastSleepReason == kIOPMSleepReasonIdle ||
++				     lastSleepReason == 0)) {
++					clock_get_uptime(&gIOLastWakeAbsTime);
++					IOLog("IOPMrootDomain: sm8750-sleep-cancel aborting pre-sleep/darkwake (trans=%u dw=%d reason=%u cap=%x->%x wake_abs=%llu)\n",
++					    _systemTransitionType, systemDarkWake ? 1 : 0, lastSleepReason, _currentCapability, _pendingCapability,
++					    (unsigned long long) gIOLastWakeAbsTime);
++					cancelIdlePowerDown(this);
++					changePowerStateWithOverrideTo(getRUN_STATE(), kCPSReasonSustainFullWake);
++					reportUserInput();
++					return kIOReturnSuccess;
++				}
++				return kIOReturnNotReady;
++			});
+ 		default: return kIOReturnBusy;
+ 		}
+ 	}
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -7384,13 +7384,9 @@
+ 		PM_LOG2("%s: cancel from machine state %d\n",
+ 		    getName(), fMachineState);
+ 		fDoNotPowerDown = true;
+-		// Stop waiting for app replys.
+-		if ((fMachineState == kIOPM_OurChangeTellPriorityClientsPowerDown) ||
+-		    (fMachineState == kIOPM_OurChangeTellUserPMPolicyPowerDown) ||
+-		    (fMachineState == kIOPM_SyncTellPriorityClientsPowerDown) ||
+-		    (fMachineState == kIOPM_SyncTellClientsPowerDown)) {
+-			cleanClientResponses(false);
+-		}
++		// Stop ack timer and pending app/client replies so cancellation completes immediately.
++		stop_ack_timer();
++		cleanClientResponses(false);
+ 		more = true;
+ 	}
+ 	return more;

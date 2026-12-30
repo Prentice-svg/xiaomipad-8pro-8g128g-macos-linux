@@ -61,13 +61,19 @@ public:
         owner=this;
         if(!publish()){owner=nullptr;thread_call_free(notify);notify=nullptr;return false;}
         retain();
+        setProperty("IOPlatformSleepAction", 80000u, 32);
         setProperty("IOPlatformWakeAction", 80000u, 32);
         sm8750_adsp_start();
         registerService();
         return true;
     }
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+        if (name && name->isEqualTo("IOPlatformSleepAction")) {
+            (void)sm8750_adsp_sleep_enter(500);
+            return kIOReturnSuccess;
+        }
         if (name && name->isEqualTo("IOPlatformWakeAction")) {
+            sm8750_adsp_sleep_exit();
             sm8750_adsp_wake_drain();
             return kIOReturnSuccess;
         }

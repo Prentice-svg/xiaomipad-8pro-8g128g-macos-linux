@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <Sm8750PowerContract.h>
 #include "Sm8750BitI2c.h"
 #include "Ktz8866Logic.h"
 #include "PianoBacklightBoard.h"
@@ -333,6 +334,7 @@ IOReturn PianoBacklight::setPowerState(unsigned long powerStateOrdinal, IOServic
         char line[160];
         pianobacklight::formatSleepLine(line, sizeof(line), sleepId, ok, readback);
         IOLog("%s\n", line);
+        if (!ok) (void)sm8750power::cancelSystemSleep("PianoBacklight", "KTZ8866 off readback failed");
     }
     return kIOPMAckImplied;
 }

@@ -19,6 +19,9 @@ int sm8750_adsp_on_thread(void);
 void sm8750_adsp_slow_callback(const char *who, uint32_t ms);
 /* Wakes the DSP thread (a client's open wants its server events). */
 void sm8750_adsp_wake(void);
+/* Parks/resumes the DSP thread around system sleep (withdraws proxy votes if still held). */
+int sm8750_adsp_sleep_enter(uint32_t timeout_ms);
+void sm8750_adsp_sleep_exit(void);
 /* Milliseconds since boot (mach_absolute_time). */
 uint64_t sm8750_adsp_now_ms(void);
 

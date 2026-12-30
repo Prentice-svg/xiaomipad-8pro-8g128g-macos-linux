@@ -456,7 +456,10 @@ uint32_t pollHardware() {
 
 // Blocks until IPCC SPI 229 or a client send wakes this thread; ms == 0 waits without a timer
 // unless a tracked control command has a pending reply deadline.
+volatile uint32_t gSleepReq, gSleepParked;
+
 uint32_t waitEvents(uint32_t ms) {
+    if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) return 0;
     if (gGlinkStarted) intentSummary();
     const uint32_t replyLeft = expireAndNextReplyMs(nowMs());
     uint32_t waitMs = ms;
@@ -472,6 +475,10 @@ uint32_t waitEvents(uint32_t ms) {
         assert_wait_deadline((event_t)(uintptr_t)&gPending, THREAD_UNINT, deadline);
     } else {
         assert_wait((event_t)(uintptr_t)&gPending, THREAD_UNINT);
+    }
+    if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return 0;
     }
     bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
     if (glinkRxPending()) bits |= kEvGlink;
@@ -1436,6 +1443,22 @@ void adspThread(void *, wait_result_t) {
     // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
     // control reply carries a bounded deadline.
     for (;;) {
+        if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gSleepParked, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)(uintptr_t)&gSleepParked);
+            while (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+                assert_wait((event_t)(uintptr_t)&gSleepReq, THREAD_UNINT);
+                if (!__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                    break;
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            __atomic_store_n(&gSleepParked, 0u, __ATOMIC_RELEASE);
+            wake(kEvGlink | kEvSmp2p | kEvAop);
+            say("sleep: resumed (slave %#x, glink %u)", gSlaveBits, gGlinkStarted ? 1u : 0u);
+            continue;
+        }
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 0) | (pending ? kEvSend : 0));
@@ -1598,10 +1621,39 @@ extern "C" void sm8750_adsp_health(Sm8750AdspHealth *out) {
     }
 }
 
+extern "C" int sm8750_adsp_sleep_enter(uint32_t timeout_ms) {
+    if (!__atomic_load_n(&gThread, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_store_n(&gSleepReq, 1u, __ATOMIC_RELEASE);
+    wake(kEvSend);
+    uint32_t waited = 0;
+    while (!__atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) && waited < timeout_ms) {
+        IOSleep(5);
+        waited += 5;
+    }
+    const bool parked = __atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) != 0;
+    bool dropped = false;
+    if (gVoted) {
+        (void)vote(0, 0, "proxy votes off for system sleep");
+        gVoted = false;
+        dropped = true;
+    }
+    say("sleep: parked %u after %u ms (proxy_dropped %u, slave %#x)",
+        parked ? 1u : 0u, waited, dropped ? 1u : 0u, gSlaveBits);
+    return parked ? 0 : -60;
+}
+
+extern "C" void sm8750_adsp_sleep_exit(void) {
+    if (!__atomic_exchange_n(&gSleepReq, 0u, __ATOMIC_ACQ_REL)) return;
+    thread_wakeup((event_t)(uintptr_t)&gSleepReq);
+    wake(kEvSend);
+}
+
 // Unconditionally wake the ADSP thread on system resume to drain any GLINK FIFO
 // messages whose IPCC doorbell was cleared in s2idle.
 extern "C" void sm8750_adsp_wake_drain(void) {
-    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop);
+    if (!gStarted) return;
+    sm8750_adsp_sleep_exit();
+    wake(kEvGlink | kEvSmp2p | kEvAop);
 }
 
 extern "C" void sm8750_adsp_start(void) {

@@ -54,6 +54,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <Sm8750PowerContract.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -232,6 +233,7 @@ class Sm8750Policy : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn setPowerState(unsigned long state, IOService *device) override;
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
   enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
@@ -269,6 +271,9 @@ class Sm8750Policy : public IOService {
   bool fDisplayPollLogged = false;
   volatile uint32_t fStatusRises = 0, fRootClamshell = 0, fRootClamshellSeen = 0;
   uint32_t fStatusRisesSeen = 0;
+  volatile uint64_t fSleepAskedMs = 0, fSleepEnterMs = 0, fWakeAskedMs = 0;
+  volatile uint32_t fCancelWakePending = 0;
+  bool fPmJoined = false, fWentOff = false;
   bool fSleepOn = false;
   uint32_t fWakeMask = 0;
   // Counters.
@@ -378,6 +383,7 @@ bool Sm8750Policy::start(IOService *provider)
     match->release();
   }
   if (IOPMrootDomain *root = getPMRootDomain()) root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
+  if (sm8750power::join(this) == kIOReturnSuccess) fPmJoined = true;
   registerService();
   kick(kService);   // the first turn, whatever is published yet
   thread_t t = nullptr;
@@ -455,7 +461,26 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
     self->kick(kRoot);
     return kIOReturnSuccess;
   }
+  if (type == kIOMessageSystemWillSleep) {
+    uint64_t expected = 0;
+    const uint64_t now = nowMs();
+    __atomic_compare_exchange_n(&self->fSleepEnterMs, &expected, now ? now : 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return kIOReturnSuccess;
+  }
+  if (type == kIOMessageSystemWillNotSleep) {
+    __atomic_store_n(&self->fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&self->fCancelWakePending, 0u, __ATOMIC_RELEASE);
+    self->kick(kRoot);
+    return kIOReturnSuccess;
+  }
   if (type == kIOMessageSystemHasPoweredOn) {
+    __atomic_store_n(&self->fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&self->fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
+      if (IOPMrootDomain *root = getPMRootDomain()) {
+        root->requestUserActive(self, "power-key cancel wake");
+        note("wake: user active re-requested after cancelled sleep");
+      }
+    }
     self->kick(kRoot);   // after a wake: everything read again
     return kIOReturnSuccess;
   }
@@ -580,14 +605,39 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
     switch (x.kind) {
       case Kind::root:
         __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
+        if (fConfig.act && x.value == kSleepNow) {
+          const uint64_t now = nowMs();
+          __atomic_store_n(&fSleepAskedMs, now, __ATOMIC_RELEASE);
+          uint64_t expected = 0;
+          __atomic_compare_exchange_n(&fSleepEnterMs, &expected, now ? now : 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+          __atomic_store_n(&fCancelWakePending, 0u, __ATOMIC_RELEASE);
+        }
         if (fConfig.act && root) root->receivePowerNotification(x.value);
         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
         break;
-      case Kind::userActive:
+      case Kind::userActive: {
         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
-        if (fConfig.act && root) root->requestUserActive(this, x.why);
+        const uint64_t now = nowMs();
+        if (fConfig.act) __atomic_store_n(&fWakeAskedMs, now, __ATOMIC_RELEASE);
+        if (fConfig.act && root) {
+          const uint64_t sleepEnterMs = __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE);
+          const uint64_t sleepMs = __atomic_load_n(&fSleepAskedMs, __ATOMIC_ACQUIRE);
+          const uint64_t sleepRefMs = sleepEnterMs ? sleepEnterMs : sleepMs;
+          if (in.screen == Screen::off || (sleepRefMs && now >= sleepRefMs && now - sleepRefMs < 45000)) {
+            const IOReturn cr = static_cast<IOService *>(root)->callPlatformFunction(
+                "sm8750-sleep-cancel", false, const_cast<char *>("Sm8750Policy"),
+                const_cast<char *>(x.why), nullptr, nullptr);
+            if (cr == kIOReturnSuccess) {
+              __atomic_store_n(&fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+              __atomic_store_n(&fCancelWakePending, 1u, __ATOMIC_RELEASE);
+              note("root domain: cancelled in-flight sleep/darkwake on user wake (%s)", x.why);
+            }
+          }
+          root->requestUserActive(this, x.why);
+        }
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
         break;
+      }
       case Kind::thermalProfile: {
         ++fProfileCalls;
         const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
@@ -759,6 +809,39 @@ void Sm8750Policy::run()
     }
     (void)bits;
   }
+}
+
+IOReturn Sm8750Policy::setPowerState(unsigned long state, IOService *)
+{
+  if (!fPmJoined) return sm8750power::kAckNow;
+  if (state == sm8750power::kOff) {
+    fWentOff = true;
+    const uint64_t sleepEnterMs = __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE);
+    const uint64_t wakeMs = __atomic_load_n(&fWakeAskedMs, __ATOMIC_ACQUIRE);
+    const uint64_t now = nowMs();
+    const Inputs in = gather(false);
+    // Cancel an in-flight sleep only when user wake was requested AFTER this sleep
+    // transition began (never on stale post-wake timestamps) and never while closed.
+    if (fConfig.act && in.lid != Lid::closed && sleepEnterMs && wakeMs &&
+        wakeMs >= sleepEnterMs && now >= wakeMs && now - wakeMs < 45000) {
+      if (sm8750power::cancelSystemSleep("Sm8750Policy", "user wake requested during sleep entry") == kIOReturnSuccess) {
+        __atomic_store_n(&fCancelWakePending, 1u, __ATOMIC_RELEASE);
+        note("sleep: cancelled in-flight suspend (user wake %llu ms after sleep entry)",
+             static_cast<unsigned long long>(wakeMs - sleepEnterMs));
+      }
+    }
+    return sm8750power::kAckNow;
+  }
+  if (!fWentOff) return sm8750power::kAckNow;
+  fWentOff = false;
+  __atomic_store_n(&fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+  if (__atomic_exchange_n(&fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
+    if (IOPMrootDomain *root = getPMRootDomain()) {
+      root->requestUserActive(this, "power-key cancel wake");
+      note("wake: user active re-requested after cancelled sleep");
+    }
+  }
+  return sm8750power::kAckNow;
 }
 
 IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
