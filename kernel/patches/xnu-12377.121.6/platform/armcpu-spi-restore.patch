@@ -1,0 +1,84 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -185,7 +185,7 @@
+ // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
+ // An SPI without a handler is counted and disabled instead of being acknowledged forever.
+ #define ARMCPU_SPI_SLOTS 128   // the MBI SPIs of crosvm's --mbi-spis (MSI/MSI-X, DroidVMGicMsi) take one each
+-struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
++struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count; bool edge; bool enabled; uint64_t router;};
+ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+ static volatile uint32_t gSpiUsed = 0;
+ static IOLock *gSpiAttachLock;
+@@ -880,7 +880,7 @@
+   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+   *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
+-  gSpi[used] = {intid, handler, context, 0};
++  gSpi[used] = {intid, handler, context, 0, edge, true, gBootAffinity};
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+   __asm__ volatile ("dsb sy" ::: "memory");
+   write32 (gDist, 0x100 + word, bit); // ISENABLER
+@@ -899,6 +899,13 @@
+ {
+   if (gDist == 0 || armcpu_gic_ready == 0) { return kIOReturnNotReady; }
+   if (intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < used; slot++) {
++    if (gSpi[slot].id == intid) {
++      __atomic_store_n (&gSpi[slot].enabled, enabled, __ATOMIC_RELEASE);
++      break;
++    }
++  }
+   write32 (gDist, (enabled ? 0x100 : 0x180) + (intid / 32) * 4, 1U << (intid % 32));
+   return kIOReturnSuccess;
+ }
+@@ -915,13 +922,46 @@
+   if (count == 0) { return kIOReturnNotReady; }
+   const uint32_t target = online[ordinal % count];
+   volatile uint64_t *route = reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid);
+-  *route = gSpiCpuAffinity[target];
++  const uint64_t affinity = gSpiCpuAffinity[target];
++  *route = affinity;
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < used; slot++) {
++    if (gSpi[slot].id == intid) {
++      __atomic_store_n (&gSpi[slot].router, affinity, __ATOMIC_RELEASE);
++      break;
++    }
++  }
+   __asm__ volatile ("dsb sy" ::: "memory");
+   *cpu = target;
+   *router = *route;
+   return kIOReturnSuccess;
+ }
+ 
++// Restores GICD distributor settings for every attached SPI after s2idle exit (IRQs masked).
++extern "C" void armcpu_spi_restore_all (void)
++{
++  if (gDist == 0 || armcpu_gic_ready == 0) { return; }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < used; slot++) {
++    const uint32_t intid = gSpi[slot].id;
++    if (intid < 32 || intid >= 1020) { continue; }
++    const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
++    write32 (gDist, 0x180 + word, bit);
++    (void)waitClear (gDist, 0, 1U << 31);
++    write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit);
++    *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
++    const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
++    const bool edge = __atomic_load_n (&gSpi[slot].edge, __ATOMIC_ACQUIRE);
++    write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
++    *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = __atomic_load_n (&gSpi[slot].router, __ATOMIC_ACQUIRE);
++    __asm__ volatile ("dsb sy" ::: "memory");
++    if (__atomic_load_n (&gSpi[slot].enabled, __ATOMIC_ACQUIRE)) {
++      write32 (gDist, 0x100 + word, bit);
++    }
++  }
++  __asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+ {
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);

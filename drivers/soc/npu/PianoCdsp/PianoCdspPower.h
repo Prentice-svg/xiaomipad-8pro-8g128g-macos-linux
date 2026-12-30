@@ -54,10 +54,17 @@ IOReturn PianoCdsp::setPowerState(unsigned long state, IOService *)
     if (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
         if (state == sm8750power::kOn) {
             power.resumed();
-            if (resume) {
+            const bool stopped = !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) &&
+                                 !__atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE) &&
+                                 gStage == PIANO_CDSP_STOPPED;
+            if (resume || stopped) {
+                const bool wasResume = resume;
                 resume = false;
                 gActive.requestRestart();
                 wake(kEvRestart);
+                say("resume: restart requested (resume=%u stopped=%u ddr=%d stage=%d)",
+                    wasResume ? 1u : 0u, stopped ? 1u : 0u,
+                    __atomic_load_n(&gDdr.installed, __ATOMIC_RELAXED), (int)gStage);
             }
         } else if ((resume = gActive.suspend())) {
             __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);

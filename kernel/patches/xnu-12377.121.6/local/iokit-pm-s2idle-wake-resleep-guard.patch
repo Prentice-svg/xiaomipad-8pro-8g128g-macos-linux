@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad-8pro-macos-linux contributors <noreply@example.invalid>
+Date: Wed, 30 Dec 2026 15:35:00 +0800
+Subject: [PATCH] iokit/pm,arm64: sync wake time on s2idle exit and restore GIC SPIs
+
+- IOPMrootDomain::powerChangeDone updates gIOLastWakeAbsTime, cancels
+  pending idle power-down, and calls reportUserInput() when waking from
+  sm8750 s2idle so powerd does not immediately re-enter SLEEP_STATE.
+- sm8750_s2idle_enter calls armcpu_spi_restore_all() before resuming
+  platform actions and secondary CPUs so attached SPI lines (Wi-Fi MSI,
+  DWC3 SPI 133, ADSP, UFS, display, etc.) keep delivering interrupts
+  after s2idle exit.
+---
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3429,8 +3429,14 @@
+ 			setProperty(kIOPMRootDomainWakeReasonKey, sm8750_name);
+ 			setProperty("sm8750-wake-reason", sm8750_reason);
+ 			claimSystemWakeEvent(this, kIOPMWakeEventSource, sm8750_name, NULL);
++			clock_get_uptime(&gIOLastWakeAbsTime);
++			idleSleepRevertible = true;
++			cancelIdlePowerDown(this);
++			IOLog("IOPMrootDomain: s2idle wake reason=%s gIOLastWakeAbsTime=%llu\n",
++			    sm8750_reason, (unsigned long long) gIOLastWakeAbsTime);
+ 			wranglerTickled = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
++			reportUserInput();
+ 			requestUserActive(this, sm8750_name);
+ 			sm8750_sleep_system_up(&sm8750_request_sleep);
+ 		} else
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -94,6 +94,7 @@
+ extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+     void *context, uint32_t *readback, uint64_t *router);
+ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
++extern void armcpu_spi_restore_all(void);
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -3282,6 +3283,7 @@
+ 	}
+ 	commpage_update_timebase();
+ 	sm8750_slept_pending = true;
++	armcpu_spi_restore_all();
+ 	if (active != NULL) {
+ 		active();
+ 	}

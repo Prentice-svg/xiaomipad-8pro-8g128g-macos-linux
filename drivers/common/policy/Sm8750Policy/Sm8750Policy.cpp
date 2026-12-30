@@ -469,12 +469,14 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
   }
   if (type == kIOMessageSystemWillNotSleep) {
     __atomic_store_n(&self->fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&self->fSleepAskedMs, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&self->fCancelWakePending, 0u, __ATOMIC_RELEASE);
     self->kick(kRoot);
     return kIOReturnSuccess;
   }
   if (type == kIOMessageSystemHasPoweredOn) {
     __atomic_store_n(&self->fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&self->fSleepAskedMs, 0u, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&self->fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
       if (IOPMrootDomain *root = getPMRootDomain()) {
         root->requestUserActive(self, "power-key cancel wake");
@@ -835,6 +837,7 @@ IOReturn Sm8750Policy::setPowerState(unsigned long state, IOService *)
   if (!fWentOff) return sm8750power::kAckNow;
   fWentOff = false;
   __atomic_store_n(&fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&fSleepAskedMs, 0u, __ATOMIC_RELEASE);
   if (__atomic_exchange_n(&fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
     if (IOPMrootDomain *root = getPMRootDomain()) {
       root->requestUserActive(this, "power-key cancel wake");
@@ -848,10 +851,26 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
                                            void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo("sm8750-policy-power-key")) {
+    const uint32_t held = uint32_t(uintptr_t(param1));
+    const uint64_t sleepEnterMs = __atomic_load_n(&fSleepEnterMs, __ATOMIC_ACQUIRE);
     const Inputs in = gather(false);
+    // If a sleep transition is already in flight (even if NativeGopDisplay still reads on),
+    // never emit a duplicate kIOPMSleepNow; cancel and wake instead.
+    if (fConfig.act && sleepEnterMs != 0 && in.lid != Lid::closed) {
+      const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
+      const IOReturn cr = sm8750power::cancelSystemSleep("Sm8750Policy", "power key during sleep entry");
+      __atomic_store_n(&fSleepEnterMs, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&fSleepAskedMs, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&fWakeAskedMs, nowMs(), __ATOMIC_RELEASE);
+      if (cr == kIOReturnSuccess) __atomic_store_n(&fCancelWakePending, 1u, __ATOMIC_RELEASE);
+      if (IOPMrootDomain *root = getPMRootDomain()) root->requestUserActive(this, "power key");
+      if (logged(n))
+        note("power key: short press (%u ms) during sleep entry (display %s): cancel (%#x) and wake",
+             held, screenName(in.screen), cr);
+      return kIOReturnSuccess;
+    }
     Actions out;
     const char *why = "";
-    const uint32_t held = uint32_t(uintptr_t(param1));
     const Key k = fEngine.powerKey(in, held, out, &why);
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
     if (logged(n))
