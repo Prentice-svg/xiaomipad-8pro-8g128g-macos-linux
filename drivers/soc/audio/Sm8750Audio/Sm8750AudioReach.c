@@ -34,7 +34,7 @@
 #define PARAM_DP_INTF 0x08001154u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
 #define CONTAINER_GC 0x0B001001u
-#define CONTAINER_SC 0x0B001002u
+#define CONTAINER_SC 0x0B001000u
 #define MEDIA_PCM 0x09001000u
 #define FIXED_POINT 1u
 #define PERF_LOW_LATENCY 2u
@@ -44,7 +44,7 @@
 #define SCENARIO_RECORD 2u
 #define SCENARIO_NONE 0xffffffffu
 #define POS_STREAM 1u
-#define POS_STR_DEV 2u
+#define POS_STR_DEV 3u
 #define POS_GLOBAL_DEV 4u
 #define POS_UNSPEC 0xffffffffu
 #define DOMAIN_ADSP 2u
