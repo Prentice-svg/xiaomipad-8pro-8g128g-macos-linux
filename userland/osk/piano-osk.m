@@ -299,27 +299,38 @@ static bool isSessionLockedOrLoginWindow(void) {
     return locked;
 }
 
+static bool isEldenUnlockActive(void) {
+    return access("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/Contents/MacOS/EldenUnlockPlugin", R_OK | X_OK) == 0 &&
+           access("/Library/Application Support/org.elden.EldenUnlock/authdb-enabled", R_OK) == 0;
+}
+
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
     const bool enabled = gUa.isEnabled() != false;
     const bool running = gUa.isRunning ? (gUa.isRunning() != false) : enabled;
     const bool switchControl = gUa.switchControlEnabled ? (gUa.switchControlEnabled() != false) : false;
 
+    // When EldenUnlock owns LoginWindow / Lock Screen, keep Apple's black Assistive Control keyboard OFF
+    // on lock screen too so it never covers EldenUnlock or hits the 90/270 AXESidecarTouchEvent bug.
+    const bool eldenUnlockOn = gScreenLocked && isEldenUnlockActive();
+
     // When EldenKeyboard is installed and the desktop is unlocked, yield desktop typing to EldenKeyboard
-    // (keep Apple's Assistive Control off). On Lock Screen / LoginWindow, third-party Aqua windows sit behind
-    // loginwindow's shield (layer 2004), so fall through to Apple's Assistive Control keyboard for password entry.
-    if (gEldenInstalled && !gScreenLocked) {
+    // (keep Apple's Assistive Control off). On Lock Screen / LoginWindow, fall through to Assistive Control
+    // unless EldenUnlock is active.
+    if ((gEldenInstalled && !gScreenLocked) || eldenUnlockOn) {
         gPolicy.initialized = false;
+        const char *reason = eldenUnlockOn ? "elden-unlock-lockscreen" : "elden-desktop";
         if ((enabled || running) && !switchControl) {
             gUa.setEnabled(false, false, true, false);
             const bool after = gUa.isEnabled() != false;
             const bool afterRun = gUa.isRunning ? (gUa.isRunning() != false) : after;
-            note("trigger=%s cover=%d ext=%u -> HIDE (elden-desktop) enabled=%d->%d running=%d->%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0, after ? 1 : 0,
+            note("trigger=%s cover=%d ext=%u -> HIDE (%s) enabled=%d->%d running=%d->%d",
+                 trigger, gCoverAttached ? 1 : 0, gExternalCount, reason, enabled ? 1 : 0, after ? 1 : 0,
                  running ? 1 : 0, afterRun ? 1 : 0);
-        } else if (strcmp(trigger, "startup") == 0 || strcmp(trigger, "screen-unlocked") == 0) {
-            note("trigger=%s cover=%d ext=%u -> NONE (elden-desktop) enabled=%d running=%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, enabled ? 1 : 0, running ? 1 : 0);
+        } else if (strcmp(trigger, "startup") == 0 || strcmp(trigger, "screen-unlocked") == 0 ||
+                   strcmp(trigger, "screen-locked") == 0) {
+            note("trigger=%s cover=%d ext=%u -> NONE (%s) enabled=%d running=%d",
+                 trigger, gCoverAttached ? 1 : 0, gExternalCount, reason, enabled ? 1 : 0, running ? 1 : 0);
         }
         return;
     }
