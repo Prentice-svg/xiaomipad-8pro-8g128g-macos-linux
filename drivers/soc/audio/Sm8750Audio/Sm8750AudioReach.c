@@ -462,6 +462,18 @@ uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32
     return finish(&w);
 }
 
+uint32_t ar_graph_command2(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg1, uint32_t sg2)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, opcode);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_APM_IID, PARAM_SG_LIST);
+    put32(&w, 2); put32(&w, sg1); put32(&w, sg2);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 /* As the DSP's own client builds it: the region follows the GPR header directly; the command header space trails the packet. */
 uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes)
 {

@@ -175,6 +175,8 @@ uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port
 uint32_t ar_config_capture_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* opcode: AR_OP_GRAPH_PREPARE, _START, _STOP or _CLOSE for the one subgraph sg. */
 uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg);
+/* Same for two coupled subgraphs (e.g. speaker RX 0x4010 + FourSemi VI TX 0x40d5) sent together. */
+uint32_t ar_graph_command2(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg1, uint32_t sg2);
 /* Maps one physically contiguous region (rounded up to 4 KiB) for the DSP; the answer is AR_OP_MEM_MAP_DONE with the handle.
  * address: a DSP address (ar_dsp_address). */
 uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes);

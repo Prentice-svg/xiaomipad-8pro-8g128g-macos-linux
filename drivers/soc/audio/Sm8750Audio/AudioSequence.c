@@ -267,7 +267,7 @@ static const ArStep kDisplay[] = {
 /* -------------------------------------------------------------------------------------------------- Project-SunUEFI phases 1-2 speaker steps */
 static ArPlaybackPlan *plan_mut(const ArSeq *s) {return (ArPlaybackPlan *)s->context;}
 static uint32_t open_dev_prot(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_protected_device(o, c, s->port, t);}
-static uint32_t close_dev_vi(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER_VI_TX);}
+static uint32_t close_dev_prot(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command2(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER, AR_SG_SPEAKER_VI_TX);}
 static uint32_t dev_tdm_tx(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm_tx(o, c, s->port, t, &plan(s)->tdm, &plan(s)->device);}
 static uint32_t map_spk_oob(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
@@ -333,14 +333,14 @@ static int spk_dap_ok(ArSeq *s, const ArAnswer *a)
     plan_mut(s)->dap_ready = 1;
     return 0;
 }
-static uint32_t prep_dev_vi(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER_VI_TX);}
-static uint32_t start_dev_vi(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_SPEAKER_VI_TX);}
-static uint32_t stop_dev_vi(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_SPEAKER_VI_TX);}
+static uint32_t prep_dev_prot(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command2(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER, AR_SG_SPEAKER_VI_TX);}
+static uint32_t start_dev_prot(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command2(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_SPEAKER, AR_SG_SPEAKER_VI_TX);}
+static uint32_t stop_dev_prot(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command2(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_SPEAKER, AR_SG_SPEAKER_VI_TX);}
 
 #define STEP_OOB_MAP {CMD("map config OOB buffer", map_spk_oob, AR_OP_MEM_MAP, ArMapped), UNDO(unmap_oob, AR_OP_MEM_UNMAP, ArBasicResult), 0, 1, 0}
 #define STEP_PROT_DEVICE \
-    {CMD("open speaker protected device+VI", open_dev_prot, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0, 0, 0}, \
-    {CMD("device TDM TX VI source", dev_tdm_tx, AR_OP_SET_CFG, ArBasicResult), UNDO(close_dev_vi, AR_OP_GRAPH_CLOSE, ArBasicResult), 0, 0, 0}, \
+    {CMD("open speaker protected device+VI", open_dev_prot, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev_prot, AR_OP_GRAPH_CLOSE, ArBasicResult), 0, 0, 0}, \
+    {CMD("device TDM TX VI source", dev_tdm_tx, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0, 0, 0}, \
     {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0, 0, 0}, \
     {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0, 0, 0}, \
     {CMD("device TDM sink interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0, 0, 0}, \
@@ -372,11 +372,9 @@ static uint32_t stop_dev_vi(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) 
     {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0, 0, 0}
 #define STEP_TAIL_PROT \
     {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0, 0, 0}, \
-    {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0, 0, 0}, \
-    {CMD("prepare VI TX device", prep_dev_vi, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0, 0, 0}, \
+    {CMD("prepare device+VI", prep_dev_prot, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0, 0, 0}, \
     {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0, 0, 0}, \
-    {CMD("start device (bit clock runs)", start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0, 0, 0}, \
-    {CMD("start VI TX device", start_dev_vi, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev_vi, AR_OP_GRAPH_STOP, ArBasicResult), 0, 0, 0}, \
+    {CMD("start device+VI", start_dev_prot, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev_prot, AR_OP_GRAPH_STOP, ArBasicResult), 0, 0, 0}, \
     {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0, 0, 0}, \
     SINK_STEP("amplifiers on")
 #define STEP_TAIL_PLAIN \

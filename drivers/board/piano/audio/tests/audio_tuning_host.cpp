@@ -234,12 +234,15 @@ uint32_t mockReply(MockDsp &d, const uint8_t *req, uint32_t reqLen, uint8_t *out
     }
     if (p.opcode == AR_OP_MEM_UNMAP) d.unmappedCount++;
     if (p.opcode == AR_OP_GRAPH_CLOSE && p.payload_bytes >= 40u) {
-        uint32_t sg = le32(p.payload + 36u);
-        if (sg == AR_SG_SPEAKER_VI_TX) d.closedVi++;
-        else if (sg == AR_SG_SPEAKER) d.closedRx++;
-        else if (sg == AR_SG_PLAY) d.closedStr++;
-        else if (sg == AR_SG_MIC) d.closedMic++;
-        else if (sg == AR_SG_CAPTURE) d.closedCap++;
+        uint32_t cnt = le32(p.payload + 32u);
+        for (uint32_t i = 0; i < cnt && 36u + i * 4u + 4u <= p.payload_bytes; ++i) {
+            uint32_t sg = le32(p.payload + 36u + i * 4u);
+            if (sg == AR_SG_SPEAKER_VI_TX) d.closedVi++;
+            else if (sg == AR_SG_SPEAKER) d.closedRx++;
+            else if (sg == AR_SG_PLAY) d.closedStr++;
+            else if (sg == AR_SG_MIC) d.closedMic++;
+            else if (sg == AR_SG_CAPTURE) d.closedCap++;
+        }
     }
     if (p.opcode == AR_OP_SET_CFG && d.injectOobError && p.payload_bytes == 16u && d.oobVirt) {
         // Set error_code=1 on first param inside OOB buffer.
