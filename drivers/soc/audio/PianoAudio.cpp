@@ -237,6 +237,7 @@ struct Speaker {
         applySpeakerTuning(p,levelQ4);
         useProt=p.fsm_rx_cfg!=nullptr && p.fsm_tx_cfg!=nullptr && p.battery_uv!=0;
         useDap=p.dap_cfg!=nullptr;
+        if(useProt) p.tdm.sync_mode=0;  // Project-SunUEFI / ACDB: short sync (0) for FourSemi TDM RX+TX
         lastBatUv=p.battery_uv;
         nextBatCheckMs=0;
         activePlan=&p;
@@ -250,6 +251,12 @@ struct Speaker {
         return ar_speaker_tuned_steps(useProt?1:0,useDap?1:0,clockHeld?1:0,hold?1:0,count);
     }
     void closed(const ArSeq &seq,bool uncertain) {
+        if(useProt || useDap) {
+            IOLog("PianoAudio: tuning state at close: useProt=%d protVerified=%d useDap=%d dapReady=%d bsg=%ums/%uuV bat=%uuV\n",
+                  useProt,activePlan?activePlan->prot_verified:0,useDap,activePlan?activePlan->dap_ready:0,
+                  activePlan?activePlan->bsg_interval_ms:0,activePlan?activePlan->bsg_voltage_step_uv:0,
+                  activePlan?activePlan->battery_uv:0);
+        }
         activePlan=nullptr;
         if(acquiring && seq.done>=1 && !seq.dsp_down) {
             clockHeld=true;
