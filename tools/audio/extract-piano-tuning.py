@@ -340,9 +340,9 @@ def _extract_tdm_extra(chunks: dict[bytes, bytes], subgraph: int, tag: int, modu
         expected[0x0800108A] = struct.pack("<5H", 4, 48, 49, 50, 51)
     if params != expected:
         raise ValueError("Unexpected TDM lanes or feedback channel map")
-    out = {0x0800113C: struct.pack("<4I", 0, 0, 4, 0)}
-    out.update(expected)
-    return out
+    # Project-SunUEFI audio_dap.py: pop 0x0800113c so neither TDM endpoint re-requests
+    # the shared clock already owned by PRM (AR_CLK_SEC_TDM_IBIT). Keep only lane & ch map.
+    return expected
 
 
 def _check_vi_control_link(chunks: dict[bytes, bytes], rx: int, tx: int) -> None:
