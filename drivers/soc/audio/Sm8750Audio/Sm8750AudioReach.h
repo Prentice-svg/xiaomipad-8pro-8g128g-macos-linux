@@ -42,23 +42,60 @@ extern "C" {
 #define AR_MOD_PCM_ENC 0x07001004u
 #define AR_MOD_PCM_DEC 0x07001005u
 #define AR_MOD_TDM_SINK 0x0700100Eu
+#define AR_MOD_TDM_SOURCE 0x0700100Fu
+#define AR_MOD_MULTI_STAGE_IIR 0x07001014u
 #define AR_MOD_MFC 0x07001015u
+#define AR_MOD_IIR_MBDRC 0x07001017u
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 #define AR_MOD_DP_SINK 0x07001069u
+#define AR_MOD_FOURSEMI_TX 0x10001110u
+#define AR_MOD_FOURSEMI_RX 0x10001111u
+#define AR_MOD_MI_ADC_SWITCH 0x1000A020u
+#define AR_MOD_MI_RECORDER_NS 0x1000A600u
+#define AR_MOD_DOLBY_DAP 0x100108DBu
+
+/* Control link & module configuration parameters (Project-SunUEFI / ACDB). */
+#define AR_PARAM_CTRL_LINK_CFG 0x08001061u
+#define AR_PROP_CTRL_LINK_INTENT_LIST 0x08001062u
+#define AR_CTRL_LINK_MODE 0x0800136Fu
+#define AR_VI_FEEDBACK_INTENT 0x08001231u
+#define AR_MI_RECORDER_INTENT 0x1000A04Eu
+#define AR_PARAM_MODULE_ENABLE 0x08001026u
+
+/* FourSemi runtime protection parameters on AR_IID_SPK_FSM_RX. */
+#define AR_FSM_RE25 0x10001fa7u
+#define AR_FSM_BATTERY 0x10001fb5u
+#define AR_FSM_BSG_CFG 0x10001fb6u
+#define AR_RE25_MIN_Q12 26215u
+#define AR_RE25_MAX_Q12 36454u
+
+/* Dolby DAP dynamic playback level parameters on AR_IID_PLAY_DAP. */
+#define AR_DAP_PREGAIN 0x00010728u
+#define AR_DAP_LEVEL_MIN (-130 * 16)
+#define AR_DAP_BYPASS_LEVEL (-831)
+
+/* Out-of-band / in-band configuration limits. */
+#define AR_CFG_BATCH_MAX 3072u
+#define AR_GET_CFG_MAX_DATA 64u
 
 /* piano's subgraphs and the instance ids the topology gives their modules. */
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_CAPTURE 0x4003u
 #define AR_SG_SPEAKER 0x4010u
+#define AR_SG_SPEAKER_VI_TX 0x40d5u
 #define AR_SG_MIC 0x4009u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
 #define AR_IID_PLAY_LOG 0x6004u
+#define AR_IID_PLAY_DAP 0x6005u
 #define AR_IID_SPK_LOG 0x6100u
 #define AR_IID_SPK_MFC 0x6101u
 #define AR_IID_SPK_TDM 0x6102u
+#define AR_IID_SPK_FSM_RX 0x6053u
+#define AR_IID_SPK_TDM_TX 0x6054u
+#define AR_IID_SPK_FSM_TX 0x6055u
 #define AR_IID_CAP_LOG 0x6020u
 #define AR_IID_CAP_MFC 0x6021u
 #define AR_IID_CAP_CNV 0x6022u
@@ -66,6 +103,11 @@ extern "C" {
 #define AR_IID_CAP_SHMEM 0x6024u
 #define AR_IID_MIC_DMA 0x6090u
 #define AR_IID_MIC_LOG 0x6091u
+#define AR_IID_MIC_MFC 0x6060u
+#define AR_IID_MIC_ADC 0x6061u
+#define AR_IID_MIC_IIR 0x6062u
+#define AR_IID_MIC_DRC 0x6063u
+#define AR_IID_MIC_NS 0x6064u
 #define AR_LOG_CODE_DEVICE 0x19abu   /* the topology's logger codes (tap point 1, mode 0) */
 #define AR_LOG_CODE_STREAM 0x19afu
 
@@ -167,6 +209,53 @@ uint32_t ar_prm_clock(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t t
 uint32_t ar_prm_clock_attr(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute);
 uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable);
 
+/* Tuned speaker/mic graph & module configuration builders (Project-SunUEFI phases 1-3). */
+typedef struct {
+    uint32_t voltage_mode;
+    uint32_t voltage_enabled;
+    uint32_t interval_ms;
+    uint32_t voltage_step_uv;
+    uint32_t temperature_mode;
+    uint32_t temperature_enabled;
+    uint32_t temperature_interval_ms;
+    uint32_t temperature_step;
+} ArFsmBsgConfig;
+
+/* Phase 1: speaker device graph with FourSemi RX (0x6053) + VI TX subgraph (0x40d5) and VI control link. */
+uint32_t ar_open_speaker_protected_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* TDM TX feedback source interface/media format/frame factor (plus optional channel map from tuning). */
+uint32_t ar_config_speaker_tdm_tx(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                  const ArTdm *t, const ArFormat *f);
+/* Out-of-band AR_OP_SET_CFG pointing at an already-mapped DSP buffer holding 8-byte-aligned APM param records. */
+uint32_t ar_set_cfg_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                        uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes);
+/* Verifies every parameter block inside the mapped OOB buffer reported error_code == 0. Returns 0 or -1. */
+int ar_check_cfg_oob_status(const uint8_t *buf, uint32_t size);
+/* In-band AR_OP_GET_CFG request for a single module parameter (payload_bytes <= AR_GET_CFG_MAX_DATA). */
+uint32_t ar_get_cfg_inband(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                           uint32_t iid, uint32_t pid, uint32_t payload_bytes);
+/* FourSemi runtime calibration & battery telemetry packets on AR_IID_SPK_FSM_RX. */
+uint32_t ar_foursemi_re25_packet(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                 const uint32_t re25[4]);
+int ar_foursemi_verify_re25_reply(const uint8_t *cfg_data, uint32_t cfg_bytes, const uint32_t expected[4]);
+int ar_foursemi_parse_bsg_reply(const uint8_t *cfg_data, uint32_t cfg_bytes, ArFsmBsgConfig *out);
+uint32_t ar_foursemi_battery_packet(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                    uint32_t voltage_uv, int has_temp, int32_t temp_deci_c);
+
+/* Phase 2: speaker stream graph with Dolby DAP (0x6005) between stream logger and device logger. */
+uint32_t ar_open_speaker_dap_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* Maps OutputVolume.h percent (0..100) + mute to signed Q4 dB in [AR_DAP_LEVEL_MIN, 0]. */
+int32_t ar_dap_level_q4_from_percent(int percent, int muted);
+/* Sends DAP_PREGAIN (and optionally PARAM_ID_MODULE_ENABLE when include_enable != 0). */
+uint32_t ar_dap_level_packet(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                             int32_t level_q4, int include_enable, uint32_t enable);
+
+/* Phase 3: stereo dual-mic device graph (DMA -> MFC 24b -> ADC -> IIR -> DRC -> NS) with control link 0x1000A04E. */
+uint32_t ar_open_mic_dsp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_open_capture_dsp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* Configures AR_IID_MIC_MFC (0x6060) output as 48 kHz 24-bit 2-channel FL/FR. */
+uint32_t ar_config_mic_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+
 /* Answers. */
 typedef struct {
     uint32_t opcode, token, src_port, dst_port, src_domain, dst_domain;
@@ -177,6 +266,8 @@ typedef struct {
     uint64_t timestamp, md_address;
     uint32_t flags, num_frames, md_status, md_handle, md_bytes;
     uint32_t payload_bytes;
+    uint32_t cfg_bytes;              /* AR_OP_RSP_GET_CFG: bytes copied into cfg_data (param header + payload) */
+    uint8_t cfg_data[AR_GET_CFG_MAX_DATA];
 } ArAnswer;
 /* ArGetCfgDone: APM_CMD_RSP_GET_CFG, status in `status` (an out-of-band GET leaves the parameters in the mapped buffer). */
 enum {ArUnknown = 0, ArBasicResult = 1, ArMapped = 2, ArWriteDone = 3, ArReadDone = 4, ArFrameworkState = 5, ArPrmDone = 6, ArGetCfgDone = 7,

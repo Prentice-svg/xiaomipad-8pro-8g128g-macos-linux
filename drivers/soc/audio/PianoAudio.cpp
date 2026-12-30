@@ -22,6 +22,7 @@
 #include "Sm8750AdspContract.h"
 #include "Sm8750DpClient.h"
 #include "Sm8750PowerContract.h"
+#include "Fs19xx.h"
 namespace {
 using namespace piano;
 constexpr unsigned queueSize=40, spfPauseMs=500;
@@ -39,6 +40,19 @@ DspLink link;
 unsigned volume=100;
 uint32_t speakerDegrees;
 bool wakeup, mute, available, inputAvailable, servicePublished;
+// Runtime Dolby DAP & FourSemi battery telemetry updates (single worker owner).
+int32_t dapTargetQ4=0, dapAppliedQ4=0;
+uint32_t dapAppliedEnable=1;
+bool dapDirty=false, dapRetry=false;
+bool rtPending=false, rtIsDap=false;
+uint32_t rtToken=0x30000000u, rtSerial=0, rtBatUv=0;
+int32_t rtDapQ4=0;
+uint32_t rtDapEnable=1;
+uint64_t rtDeadline=0, nextBatCheckMs=0;
+uint32_t lastBatUv=0;
+bool publishedProt=false, publishedDap=false;
+Message workerRxMsg;
+uint8_t workerRtPkt[GPR_MAX_PACKET];
 // This predicate is shared with a free worker function, not IOService's PM state.
 bool gChannelRegistrationComplete;
 GprSpfProbe probe;
@@ -119,11 +133,15 @@ void control(void *,int level,int muted) {
     if(level>=0) volume=level>100?100:level;
     if(muted>=0) mute=muted;
     const uint32_t gainQ15=mute?0u:uint32_t(piano_output_volume_q15(int(volume)));
+    dapTargetQ4=ar_dap_level_q4_from_percent(int(volume),mute);
+    dapDirty=true;
+    wakeLocked(l);
     IOService *svc=service;
     if(svc) svc->retain();
     IOLockUnlock(l);
     if(svc) {
         svc->setProperty("PlaybackGainQ15",gainQ15,32);
+        svc->setProperty("DolbyDapLevelQ4",uint64_t(int64_t(dapTargetQ4)),64);
         svc->release();
     }
 }
@@ -176,14 +194,17 @@ struct Env {
     static void clean(void *address,unsigned bytes) { dmaClean(address,bytes); }
 };
 
-int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
+struct Speaker;
+int ampsOnJob(void *context);
 int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
 struct Speaker {
     static constexpr const char *kName="speaker", *kTag="", *kProperties="Playback";
     static constexpr uint32_t kTokens=0, kPort=AR_PORT_DATA;
     static constexpr unsigned kOffset=0;
     Amplifiers amps;
+    ArPlaybackPlan *activePlan=nullptr;
     bool clockHeld=false, acquiring=false, releasing=false;   // the TDM's clock at PRM
+    bool useProt=false, useDap=false;
 
     bool usable() const { return true; }
     bool probe() {
@@ -204,16 +225,32 @@ struct Speaker {
     void release() { releasePlaybackHardware(); }
     void plan(ArPlaybackPlan &p) {
         ar_speaker_defaults(&p);
-        p.sink_on=ampsOnJob; p.sink_off=ampsOffJob;
+        IOLock *l=loadLock();
+        IOLockLock(l);
+        const int32_t levelQ4=ar_dap_level_q4_from_percent(int(volume),mute);
+        dapAppliedQ4=levelQ4;
+        dapAppliedEnable=levelQ4>AR_DAP_BYPASS_LEVEL?1u:0u;
+        dapTargetQ4=levelQ4;
+        dapDirty=false;
+        dapRetry=false;
+        IOLockUnlock(l);
+        applySpeakerTuning(p,levelQ4);
+        useProt=p.fsm_rx_cfg!=nullptr && p.fsm_tx_cfg!=nullptr && p.battery_uv!=0;
+        useDap=p.dap_cfg!=nullptr;
+        lastBatUv=p.battery_uv;
+        nextBatCheckMs=0;
+        activePlan=&p;
+        p.owner=this; p.sink_on=ampsOnJob; p.sink_off=ampsOffJob;
     }
     const ArStep *steps(bool cleanup,unsigned *count) {
-        if(cleanup) return ar_speaker_steps(count);
+        if(cleanup) return ar_speaker_tuned_steps(useProt?1:0,useDap?1:0,0,0,count);
         const bool hold=!sm8750power::llccIslandReady();
         acquiring=!clockHeld && hold;
         releasing=clockHeld && !hold;
-        return ar_speaker_steps_held(clockHeld?1:0,hold?1:0,count);
+        return ar_speaker_tuned_steps(useProt?1:0,useDap?1:0,clockHeld?1:0,hold?1:0,count);
     }
     void closed(const ArSeq &seq,bool uncertain) {
+        activePlan=nullptr;
         if(acquiring && seq.done>=1 && !seq.dsp_down) {
             clockHeld=true;
             service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
@@ -228,8 +265,8 @@ struct Speaker {
         if(uncertain) clockHeld=false;   // the cleanup at the next open releases it
         if(!clockHeld) releasePlaybackHardware();
     }
-    void cleaned() { clockHeld=false; }
-    void lost() { clockHeld=acquiring=releasing=false; }
+    void cleaned() { activePlan=nullptr; clockHeld=false; }
+    void lost() { activePlan=nullptr; clockHeld=acquiring=releasing=false; }
     void streamStarted() { playbackFilterReset(); }
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
         // The device's stereo goes into the slot's second half and is spread from the front: each frame is read before it is overwritten.
@@ -308,6 +345,16 @@ private:
 
 Playback<Env,Speaker> speakerPlayback;
 Playback<Env,Display> displayPlayback;
+
+int ampsOnProtectedTrue(void *) { return ampsOnWithProtection(true); }
+int ampsOnProtectedFalse(void *) { return ampsOnWithProtection(false); }
+int ampsOnJob(void *context) {
+    auto *spk = static_cast<Speaker *>(context);
+    const bool verified = spk && spk->activePlan && spk->activePlan->prot_verified != 0;
+    if (hasHardwareAction(ampsOnProtectedTrue)) return runHardwareAction(ampsOnProtectedTrue, nullptr);
+    if (hasHardwareAction(ampsOnProtectedFalse)) return runHardwareAction(ampsOnProtectedFalse, nullptr);
+    return runHardwareAction(verified ? ampsOnProtectedTrue : ampsOnProtectedFalse, nullptr);
+}
 
 void running(void *,int out,int input) {
     IOLock *l=loadLock();
@@ -414,6 +461,32 @@ void packet(const Message &m) {
     ArAnswer answer={};
     int kind=ar_parse(m.bytes,m.size,&answer);
     if(answer.src_domain!=GPR_DOMAIN_ADSP || answer.dst_domain!=GPR_DOMAIN_APPS) return;
+    if(rtPending && answer.dst_port==AR_PORT_APM && answer.token==rtToken &&
+       kind==ArBasicResult && answer.result_opcode==AR_OP_SET_CFG) {
+        rtPending=false;
+        if(rtIsDap) {
+            if(answer.status==0) {
+                dapAppliedQ4=rtDapQ4;
+                dapAppliedEnable=rtDapEnable;
+                dapRetry=false;
+                if(service) {
+                    service->setProperty("DolbyDapLevelQ4",uint64_t(int64_t(dapAppliedQ4)),64);
+                    service->setProperty("DolbyDapEnabled",dapAppliedEnable?kOSBooleanTrue:kOSBooleanFalse);
+                }
+            } else {
+                dapRetry=true;
+                IOLog("PianoAudio: DAP_PREGAIN update failed status=%#x\n",answer.status);
+            }
+        } else {
+            if(answer.status==0) {
+                lastBatUv=rtBatUv;
+                if(service) service->setProperty("SpeakerBatVoltageUv",lastBatUv,32);
+            } else {
+                IOLog("PianoAudio: FourSemi battery update failed status=%#x\n",answer.status);
+            }
+        }
+        return;
+    }
     speakerPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
     displayPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
     pianocapture::packet(m.bytes,m.size,answer,kind);
@@ -457,7 +530,6 @@ void worker(void *,wait_result_t) {
     uint64_t dspCheck=0, droppedSeen=0;
     Sm8750AdspHealth health={};
     for(;;) {
-        Message m;
         bool has;
         DspLink seen;
         uint64_t dropped;
@@ -470,6 +542,7 @@ void worker(void *,wait_result_t) {
             displayPlayback.resetOnWorkerExit();
             ampsOff(nullptr);
             releaseAmpPreset();
+            releaseAudioTuning();
             IOLockLock(l);
             available=false;
             inputAvailable=false;
@@ -479,7 +552,7 @@ void worker(void *,wait_result_t) {
             if(toRelease) toRelease->release();
             return;
         }
-        has=rx.pop(m); seen=link; dropped=rx.dropped+rxOversize;
+        has=rx.pop(workerRxMsg); seen=link; dropped=rx.dropped+rxOversize;
         IOLockUnlock(l);
         if(dropped!=droppedSeen) {
             droppedSeen=dropped;
@@ -494,6 +567,8 @@ void worker(void *,wait_result_t) {
             speakerPlayback.lost();
             displayPlayback.lost();
             pianocapture::disconnect(true);
+            rtPending=false;
+            nextBatCheckMs=0;
             svc->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
             svc->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
         }
@@ -506,7 +581,7 @@ void worker(void *,wait_result_t) {
             pianocapture::reconnect();
             svc->setProperty("PlaybackStartupPhase","probing SPF");
         }
-        if(has) packet(m);
+        if(has) packet(workerRxMsg);
         if(!dsp.down && probe.state!=SpfReady && now>=probeDeadline) {
             if(probe.state==SpfWaiting) gpr_spf_timeout(&probe);
             uint8_t message[GPR_HEADER_BYTES];
@@ -525,16 +600,79 @@ void worker(void *,wait_result_t) {
         }
         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
             spfAnnounced=true;
+            const bool tuningLoaded=loadAudioTuning();
+            svc->setProperty("AudioTuningLoaded",tuningLoaded?kOSBooleanTrue:kOSBooleanFalse);
+            svc->setProperty("SpeakerProtCapable",audioTuningHasSpeakerProt()?kOSBooleanTrue:kOSBooleanFalse);
+            svc->setProperty("DolbyDapCapable",audioTuningHasDap()?kOSBooleanTrue:kOSBooleanFalse);
+            svc->setProperty("MicDspCapable",audioTuningHasMicDsp()?kOSBooleanTrue:kOSBooleanFalse);
             if(captureResources) svc->setProperty("CaptureStartupPhase","idle");
             const bool amplifiers=speakerPlayback.route.probe();
             svc->setProperty("PlaybackStartupPhase","ready");
-            IOLog("PianoAudio: AudioReach transports ready (amplifiers %s)\n",amplifiers?"ready":"probed again at the next open");
+            IOLog("PianoAudio: AudioReach transports ready (amplifiers %s, tuning=%d prot=%d dap=%d micDsp=%d)\n",
+                  amplifiers?"ready":"probed again at the next open",
+                  tuningLoaded,audioTuningHasSpeakerProt(),audioTuningHasDap(),audioTuningHasMicDsp());
         }
         const bool ready=!dsp.down && spfAnnounced;
-        speakerPlayback.run(now,ready,!pianocapture::commandPending() && !displayPlayback.commandPending(),periodTicks);
-        displayPlayback.run(now,ready,!pianocapture::commandPending() && !speakerPlayback.commandPending(),periodTicks);
+        if(rtPending && now>=rtDeadline) {
+            rtPending=false;
+            if(rtIsDap) dapRetry=true;
+            IOLog("PianoAudio: runtime %s command timed out\n",rtIsDap?"DAP_PREGAIN":"FSM_BATTERY");
+        }
+        const bool allowCmd=!rtPending;
+        speakerPlayback.run(now,ready,allowCmd && !pianocapture::commandPending() && !displayPlayback.commandPending(),periodTicks);
+        displayPlayback.run(now,ready,allowCmd && !pianocapture::commandPending() && !speakerPlayback.commandPending(),periodTicks);
         if(probe.state==SpfReady || pianocapture::active())
-            pianocapture::advance(now,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
+            pianocapture::advance(now,allowCmd && !speakerPlayback.commandPending() && !displayPlayback.commandPending());
+        const bool protNow=speakerPlayback.isProtVerified();
+        const bool dapNow=speakerPlayback.isDapReady();
+        if(protNow!=publishedProt) {
+            publishedProt=protNow;
+            svc->setProperty("SpeakerProtectionActive",protNow?kOSBooleanTrue:kOSBooleanFalse);
+            svc->setProperty("SpeakerGainCap",uint32_t(protNow?FS19XX_GAIN_CAP_PROTECTED:FS19XX_GAIN_CAP),32);
+        }
+        if(dapNow!=publishedDap) {
+            publishedDap=dapNow;
+            svc->setProperty("DolbyDapActive",dapNow?kOSBooleanTrue:kOSBooleanFalse);
+        }
+        if(ready && !rtPending && !speakerPlayback.commandPending() &&
+           !displayPlayback.commandPending() && !pianocapture::commandPending()) {
+            if(dapNow) {
+                IOLockLock(l);
+                const bool dirty=dapDirty;
+                const int32_t target=dapTargetQ4;
+                if(dirty) dapDirty=false;
+                IOLockUnlock(l);
+                if(dirty || dapRetry) {
+                    const uint32_t en=target>AR_DAP_BYPASS_LEVEL?1u:0u;
+                    const int incEn=(dapRetry || en!=dapAppliedEnable)?1:0;
+                    if(incEn || target!=dapAppliedQ4) {
+                        rtToken=0x30000000u+(++rtSerial&0x0fffffffu);
+                        const uint32_t n=ar_dap_level_packet(workerRtPkt,sizeof workerRtPkt,AR_PORT_APM,rtToken,target,incEn,en);
+                        if(n && !sm8750_adsp_send(ch,workerRtPkt,n)) {
+                            rtPending=true; rtIsDap=true; rtDapQ4=target; rtDapEnable=en; rtDeadline=now+answerMs;
+                        } else {
+                            dapRetry=true;
+                        }
+                    }
+                }
+            }
+            if(!rtPending && protNow) {
+                const uint32_t interval=speakerPlayback.bsgIntervalMs();
+                const uint32_t stepUv=speakerPlayback.bsgVoltageStepUv();
+                if(interval>=100u && interval<=60000u && now>=nextBatCheckMs) {
+                    nextBatCheckMs=now+interval;
+                    uint32_t uv=0;
+                    readBatteryForAudio(&uv,nullptr);
+                    if(uv && (lastBatUv==0 || (uv>lastBatUv?uv-lastBatUv:lastBatUv-uv)>=stepUv)) {
+                        rtToken=0x30000000u+(++rtSerial&0x0fffffffu);
+                        const uint32_t n=ar_foursemi_battery_packet(workerRtPkt,sizeof workerRtPkt,AR_PORT_APM,rtToken,uv,0,0);
+                        if(n && !sm8750_adsp_send(ch,workerRtPkt,n)) {
+                            rtPending=true; rtIsDap=false; rtBatUv=uv; rtDeadline=now+answerMs;
+                        }
+                    }
+                }
+            }
+        }
         publishReady(svc,ready,ready && pianocapture::usable());
         IOLockLock(l);
         // Run a pending new open after its previous graph has finished unwinding.

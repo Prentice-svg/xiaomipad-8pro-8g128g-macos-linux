@@ -28,7 +28,7 @@ ArSeq clocks, graph;
 ArPump pump;
 uint64_t deadline, lastStats;
 uint32_t epoch, openedEpoch, tokenBase;
-bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph;
+bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph, usingDsp;
 GraphLeftovers graphLeft, clocksLeft;
 int16_t fifo[fifoFrames][channels];
 unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
@@ -104,8 +104,9 @@ void cleanup(bool graphFirst) {
     unsigned count;
     cleaningGraph=graphFirst;
     if(graphFirst) {
-        const ArStep *steps=ar_capture_graph_steps(&count);
+        const ArStep *steps=usingDsp?ar_capture_dsp_graph_steps(&count):ar_capture_graph_steps(&count);
         ar_seq_init_cleanup(&graph,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase+0x200,&plan,graphLeft.handle);
+        graph.oob_handle=graphLeft.oobHandle;
     } else {
         const ArStep *steps=ar_capture_clock_steps(&count);
         ar_seq_init_cleanup(&clocks,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase,&plan,0);
@@ -125,6 +126,9 @@ void begin() {
     ar_mic_defaults(&plan);
     plan.buffer_phys=pcmIova+pcmDirectionBytes;
     plan.buffer_bytes=pcmDirectionBytes;
+    usingDsp=audioTuningHasMicDsp();
+    if(usingDsp) applyMicTuning(plan);
+    service->setProperty("MicDspActive",usingDsp?kOSBooleanTrue:kOSBooleanFalse);
     // Each opening has its own control and data token bands, including all unwind steps.
     tokenBase=0x20000000u|((openedEpoch&0x1ffffu)<<10);
     if(graphLeft.uncertain || clocksLeft.uncertain) cleanup(graphLeft.uncertain);
@@ -132,10 +136,10 @@ void begin() {
 }
 void startGraph() {
     unsigned count;
-    const ArStep *steps=ar_capture_graph_steps(&count);
+    const ArStep *steps=usingDsp?ar_capture_dsp_graph_steps(&count):ar_capture_graph_steps(&count);
     ar_seq_init(&graph,steps,count,AR_PORT_APM,AR_PORT_PRM,tokenBase+0x200,&plan);
     streaming=false; pump={};
-    state(Graph,"opening microphone and capture graphs");
+    state(Graph,usingDsp?"opening microphone DSP and capture graphs":"opening microphone and capture graphs");
 }
 void copyPeriod(const ArAnswer &answer) {
     const unsigned n=answer.data_bytes/(channels*sizeof(int16_t));

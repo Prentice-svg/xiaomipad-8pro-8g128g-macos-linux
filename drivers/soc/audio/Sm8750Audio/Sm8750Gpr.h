@@ -20,7 +20,7 @@ extern "C" {
 #define GPR_OP_BASIC_RESULT 0x02001005u      /* payload {opcode, status} */
 #define GPR_OP_APM_GET_SPF_STATE 0x01001021u
 #define GPR_OP_APM_SPF_STATE 0x02001007u     /* payload {status}: 1 ready */
-#define GPR_MAX_PACKET 512u
+#define GPR_MAX_PACKET 1024u
 
 typedef struct {
     uint32_t version, header_bytes, size;

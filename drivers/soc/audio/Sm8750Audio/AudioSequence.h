@@ -32,6 +32,8 @@ typedef struct {
     int undo_answer;
     ArLocal undo_local;      /* or a local action, or nothing to undo */
     int prm;                 /* a PRM request: sent from, and answered to, the PRM port */
+    int oob_map;             /* ArMapped stores into oob_handle instead of handle */
+    int (*on_answer)(ArSeq *s, const ArAnswer *a); /* optional payload validator; non-zero fails the step */
 } ArStep;
 
 enum {ArSeqIdle, ArSeqWaiting, ArSeqUp, ArSeqUnwinding, ArSeqDown, ArSeqFailed};
@@ -47,6 +49,7 @@ struct ArSeq {
     uint32_t token_base;     /* step i's token: base + i; its undo's: base + 0x100 + i */
     void *context;           /* the owner's (the builders and local actions read it) */
     uint32_t handle;         /* the MEM_MAP handle, from the ArMapped answer (0: none) */
+    uint32_t oob_handle;     /* optional config OOB MEM_MAP handle (0: none) */
     int state, error, failed_step;
     unsigned done;           /* steps completed, forward */
     unsigned undo_next;      /* while unwinding: steps [0, undo_next) are still to undo */
@@ -93,11 +96,33 @@ typedef struct {
     void *owner;
     int (*sink_on)(void *owner);    /* the amplifiers or the link's sound; 0, an error or ArLocalPending */
     int (*sink_off)(void *owner);   /* must not fail silently: its error is counted, never stops the unwinding */
+    /* Optional Project-SunUEFI phases 1-2 tuning context (NULL/0 = plain passthrough graph). */
+    uint64_t oob_phys;
+    uint32_t oob_bytes;
+    void *oob_virt;
+    uint32_t oob_last_bytes;
+    void (*oob_clean)(void *addr, uint32_t bytes);
+    void (*oob_invalidate)(void *addr, uint32_t bytes);
+    const uint8_t *tdm_rx_extra, *tdm_tx_extra, *fsm_rx_cfg, *fsm_tx_cfg, *dap_cfg;
+    uint32_t tdm_rx_extra_bytes, tdm_tx_extra_bytes, fsm_rx_cfg_bytes, fsm_tx_cfg_bytes, dap_cfg_bytes;
+    uint32_t re25[4];
+    uint32_t battery_uv;
+    int battery_has_temp;
+    int32_t battery_temp_deci_c;
+    int32_t dap_level_q4;
+    uint32_t dap_enable;
+    /* Verified outputs populated by sequence callbacks. */
+    int prot_verified;
+    int dap_ready;
+    uint32_t bsg_interval_ms;
+    uint32_t bsg_voltage_step_uv;
 } ArPlaybackPlan;
 /* The plans' steps (static, ArPlaybackPlan as the sequence's context) and their number. */
 const ArStep *ar_speaker_steps(unsigned *count);
 /* clock_already_on: held from an earlier session, released at this close unless keep_clock_on. */
 const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count);
+/* Tuned speaker plan (has_prot: FourSemi TX/RX + VI + Re25 + battery; has_dap: Dolby DAP 95-param). */
+const ArStep *ar_speaker_tuned_steps(int has_prot, int has_dap, int clock_already_on, int keep_clock_on, unsigned *count);
 const ArStep *ar_display_steps(unsigned *count);
 void ar_speaker_defaults(ArPlaybackPlan *p);
 void ar_display_defaults(ArPlaybackPlan *p);
@@ -106,17 +131,28 @@ void ar_display_defaults(ArPlaybackPlan *p);
  * enables them) and the RX core mclk; then the mic device graph and the capture stream opened, configured, mapped, prepared and
  * started. Each undone in reverse. */
 typedef struct {
-    ArFormat device;         /* VA TX0: 48000, 16, 2 (Ubuntu's topology) */
+    ArFormat device;         /* VA TX0: 48000, 16, 2 (plain) or 48000, 24, 2 (DSP chain) */
     ArFormat stream;         /* what the kernel reads: 48000, 16, 2 */
     uint32_t channel_mask;   /* VA TX0's codec DMA channels: 0x3 (DEC0, DEC1) */
     uint64_t buffer_phys;    /* the capture buffer: below 4 GiB, 4 KiB aligned */
     uint32_t buffer_bytes;
     uint32_t stream_id;      /* 0x1001 */
+    /* Optional Project-SunUEFI phase 3 stereo dual-mic DSP context (NULL/0 = plain graph). */
+    uint64_t oob_phys;
+    uint32_t oob_bytes;
+    void *oob_virt;
+    uint32_t oob_last_bytes;
+    void (*oob_clean)(void *addr, uint32_t bytes);
+    void (*oob_invalidate)(void *addr, uint32_t bytes);
+    const uint8_t *adc_cfg, *iir_cfg, *drc_cfg, *ns_cfg;
+    uint32_t adc_cfg_bytes, iir_cfg_bytes, drc_cfg_bytes, ns_cfg_bytes;
+    int dsp_ready;
 } ArMicPlan;
 void ar_mic_defaults(ArMicPlan *p);
 /* The host runs SoundWire/codec setup between the clock and graph sequences. */
 const ArStep *ar_capture_clock_steps(unsigned *count);
 const ArStep *ar_capture_graph_steps(unsigned *count);
+const ArStep *ar_capture_dsp_graph_steps(unsigned *count);
 
 /* ---- the period pump: a running stream keeps up to `depth` periods queued at the DSP, each slot of the mapped buffer written by the
  * owner before its WRITE goes out, refilled as WRITE_DONE returns it. A WRITE_DONE with an error, for an unknown slot, or a period out

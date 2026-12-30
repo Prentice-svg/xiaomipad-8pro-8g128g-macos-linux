@@ -11,6 +11,11 @@
 #include "AudioAmps.h"
 #include "AudioSafety.h"
 #include "AudioSha256.h"
+#include "AudioTuning.h"
+#include "AudioSequence.h"
+#include "EspFirmware.h"
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSNumber.h>
 #if !PIANO_FS19XX_EMBEDDED_PRESET
 #include "EspPins.h"
 #endif
@@ -42,6 +47,16 @@ bool gSafetyReady;
 #if !PIANO_FS19XX_EMBEDDED_PRESET
 espfw::Image gEspPreset;
 #endif
+
+uint8_t *gTuningBlob;
+uint32_t gTuningBlobBytes;
+AudioTuningPack gTuningPack;
+bool gTuningValid;
+uint8_t *gDapMutable;
+uint32_t gDapMutableBytes;
+
+void oobCleanCb(void *addr, uint32_t bytes) { dmaClean(addr, bytes); }
+void oobInvalidateCb(void *addr, uint32_t bytes) { dmaInvalidate(addr, bytes); }
 
 void delayUs(void *, unsigned us) {
     uint64_t interval = 0;
@@ -224,10 +239,15 @@ bool ampsProbe() {
     return true;
 }
 
-int ampsOn(void *) {
+int ampsOnWithProtection(bool protectionVerified) {
     if (!gAmpsInitialized || gAmps.configured != ((1u << kAmpCount) - 1u)) return -1;
-    // Without ADSP VI speaker protection, cap amplifier gain at FS19XX_GAIN_CAP (231, -9 dB).
-    int rc = audio_amps_start_capped(&gAmps, FS19XX_GAIN_CAP, FS19XX_GAIN_CAP);
+    // Fail-closed: unlock FS19XX_GAIN_CAP_PROTECTED (243, -4.5 dB) ONLY when FourSemi TX/RX VI
+    // protection, Re25 readback, BSG config and initial battery telemetry were all verified by DSP.
+    const bool verified = protectionVerified && gTuningValid;
+    const unsigned gainCap = verified ? FS19XX_GAIN_CAP_PROTECTED : FS19XX_GAIN_CAP;
+    IOLog("PianoAudio: starting FS19xx amplifiers with gainCap=%u (%s)\n",
+          gainCap, verified ? "protected -4.5 dB" : "unprotected -9.0 dB");
+    int rc = audio_amps_start_capped(&gAmps, gainCap, gainCap);
     if (rc != AudioAmpsOk) {
         IOLog("PianoAudio: FS19xx start failed: %s\n", audio_amps_error(rc));
         return -1;
@@ -245,6 +265,143 @@ int ampsOn(void *) {
         return -1;
     }
     return 0;
+}
+
+int ampsOn(void *) {
+    return ampsOnWithProtection(false);
+}
+
+bool readBatteryForAudio(uint32_t *voltageUv, int32_t *tempDeciC) {
+    if (!voltageUv) return false;
+    *voltageUv = 0;
+    if (tempDeciC) *tempDeciC = 0;
+    OSDictionary *matching = IOService::serviceMatching("PianoPower");
+    IOService *pwr = matching ? IOService::copyMatchingService(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    if (!pwr) return false;
+    OSNumber *vNum = OSDynamicCast(OSNumber, pwr->getProperty("PackVoltageUV"));
+    OSNumber *tNum = OSDynamicCast(OSNumber, pwr->getProperty("PackTemperatureCentiC"));
+    const uint64_t uv = vNum ? vNum->unsigned64BitValue() : 0;
+    const bool haveT = tNum != nullptr;
+    const int64_t centiC = haveT ? int64_t(tNum->unsigned64BitValue()) : 0;
+    pwr->release();
+    if (uv < 2500000u || uv > 10000000u) return false;
+    *voltageUv = uint32_t(uv);
+    if (tempDeciC && haveT) *tempDeciC = int32_t(centiC / 10);
+    return haveT;
+}
+
+bool loadAudioTuning() {
+    if (gTuningValid) return true;
+    auto *vol = IOMallocType(espfw::Volume);
+    if (!vol) return false;
+    bool loaded = false;
+    if (vol->mount(true, nullptr)) {
+        static const char *const kPaths[] = {
+            "EFI/DARWIN/firmware/current/piano-audio-tuning.bin",
+            "EFI/DARWIN/piano-audio-tuning.bin",
+            "EFI/UniXNU/piano-audio-tuning.bin",
+        };
+        for (const char *path : kPaths) {
+            FatFile file;
+            const int rc = fat_open(&vol->fat, path, &file);
+            if (rc == FatNotFound) continue;
+            if (rc || file.directory || !file.size || file.size > AUDIO_TUNING_MAX_BYTES) {
+                IOLog("PianoAudio: invalid tuning file %s (rc=%d size=%u)\n", path, rc, file.size);
+                break;
+            }
+            auto *buf = static_cast<uint8_t *>(IOMallocData(file.size));
+            if (!buf) break;
+            if (!fat_read(&vol->fat, &file, 0, buf, file.size)) {
+                AudioTuningPack parsed;
+                const int prc = audio_tuning_parse(buf, file.size, &parsed);
+                if (prc == AUDIO_TUNING_OK) {
+                    gTuningBlob = buf;
+                    gTuningBlobBytes = file.size;
+                    gTuningPack = parsed;
+                    gTuningValid = true;
+                    uint32_t dapSize = 0;
+                    const uint8_t *dapSrc = audio_tuning_section(&gTuningPack, PAT_SEC_DOLBY_DAP, &dapSize);
+                    if (dapSrc && dapSize) {
+                        gDapMutable = static_cast<uint8_t *>(IOMallocData(dapSize));
+                        if (gDapMutable) {
+                            memcpy(gDapMutable, dapSrc, dapSize);
+                            gDapMutableBytes = dapSize;
+                        }
+                    }
+                    IOLog("PianoAudio: loaded %s (%u B, sections=%u, prot=%d, dap=%d, micDsp=%d)\n",
+                          path, file.size, gTuningPack.section_count,
+                          audio_tuning_has_speaker_prot(&gTuningPack),
+                          gDapMutable != nullptr,
+                          audio_tuning_has_mic_dsp(&gTuningPack));
+                    loaded = true;
+                } else {
+                    IOLog("PianoAudio: rejected tuning pack %s (err=%d)\n", path, prc);
+                    IOFreeData(buf, file.size);
+                }
+            } else {
+                IOFreeData(buf, file.size);
+            }
+            break;
+        }
+    }
+    IOFreeType(vol, espfw::Volume);
+    return loaded;
+}
+
+void releaseAudioTuning() {
+    if (gDapMutable) { IOFreeData(gDapMutable, gDapMutableBytes); gDapMutable = nullptr; gDapMutableBytes = 0; }
+    if (gTuningBlob) { IOFreeData(gTuningBlob, gTuningBlobBytes); gTuningBlob = nullptr; gTuningBlobBytes = 0; }
+    gTuningPack = {};
+    gTuningValid = false;
+}
+
+bool audioTuningHasSpeakerProt() { return gTuningValid && audio_tuning_has_speaker_prot(&gTuningPack) != 0; }
+bool audioTuningHasDap() { return gTuningValid && gDapMutable != nullptr && gDapMutableBytes != 0; }
+bool audioTuningHasMicDsp() { return gTuningValid && audio_tuning_has_mic_dsp(&gTuningPack) != 0; }
+
+void applySpeakerTuning(ArPlaybackPlan &plan, int32_t dapLevelQ4) {
+    if (!gTuningValid) return;
+    plan.oob_phys = pcmIova + oobSpeakerOffset;
+    plan.oob_bytes = oobBytes;
+    plan.oob_virt = pcmAt(oobSpeakerOffset);
+    plan.oob_clean = oobCleanCb;
+    plan.oob_invalidate = oobInvalidateCb;
+    if (audio_tuning_has_speaker_prot(&gTuningPack)) {
+        plan.tdm_rx_extra = audio_tuning_section(&gTuningPack, PAT_SEC_TDM_RX, &plan.tdm_rx_extra_bytes);
+        plan.tdm_tx_extra = audio_tuning_section(&gTuningPack, PAT_SEC_TDM_TX, &plan.tdm_tx_extra_bytes);
+        plan.fsm_rx_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_FSM_RX, &plan.fsm_rx_cfg_bytes);
+        plan.fsm_tx_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_FSM_TX, &plan.fsm_tx_cfg_bytes);
+        for (unsigned i = 0; i < 4u; ++i) plan.re25[i] = gTuningPack.re25[i];
+        uint32_t uv = 0;
+        int32_t tempDeciC = 0;
+        plan.battery_has_temp = readBatteryForAudio(&uv, &tempDeciC) ? 1 : 0;
+        plan.battery_uv = uv;
+        plan.battery_temp_deci_c = tempDeciC;
+    }
+    if (gDapMutable && gDapMutableBytes) {
+        const uint32_t enable = dapLevelQ4 > AR_DAP_BYPASS_LEVEL ? 1u : 0u;
+        if (audio_tuning_patch_dap_level(gDapMutable, gDapMutableBytes, AR_IID_PLAY_DAP, dapLevelQ4, enable) == AUDIO_TUNING_OK) {
+            plan.dap_cfg = gDapMutable;
+            plan.dap_cfg_bytes = gDapMutableBytes;
+            plan.dap_level_q4 = dapLevelQ4;
+            plan.dap_enable = enable;
+        }
+    }
+}
+
+void applyMicTuning(ArMicPlan &plan) {
+    if (!audioTuningHasMicDsp()) return;
+    plan.device.bits = 24;
+    plan.oob_phys = pcmIova + oobMicOffset;
+    plan.oob_bytes = oobBytes;
+    plan.oob_virt = pcmAt(oobMicOffset);
+    plan.oob_clean = oobCleanCb;
+    plan.oob_invalidate = oobInvalidateCb;
+    plan.adc_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_MIC_ADC, &plan.adc_cfg_bytes);
+    plan.iir_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_MIC_IIR, &plan.iir_cfg_bytes);
+    plan.drc_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_MIC_DRC, &plan.drc_cfg_bytes);
+    plan.ns_cfg = audio_tuning_section(&gTuningPack, PAT_SEC_MIC_NS, &plan.ns_cfg_bytes);
 }
 
 int ampsOff(void *) {

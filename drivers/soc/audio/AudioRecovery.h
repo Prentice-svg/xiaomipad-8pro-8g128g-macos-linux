@@ -61,16 +61,18 @@ struct DspSession {
 struct GraphLeftovers {
     bool uncertain = false;
     uint32_t handle = 0;
+    uint32_t oobHandle = 0;
     void closed(const ArSeq &s) {
         if (s.dsp_down) return;
         uncertain = s.undo_errors != 0;
         handle = uncertain ? s.handle : 0;
+        oobHandle = uncertain ? s.oob_handle : 0;
     }
     void cleaned(const ArSeq &s) {
         uncertain = s.timeouts != 0 || s.dsp_down;
-        if (!uncertain) handle = 0;
+        if (!uncertain) { handle = 0; oobHandle = 0; }
     }
-    void reset() { uncertain = false; handle = 0; }
+    void reset() { uncertain = false; handle = 0; oobHandle = 0; }
 };
 
 // Probed again at the next open after a failed probe, start or shutdown.

@@ -55,6 +55,11 @@ public:
     // The rest is the worker's.
     bool active() const { return started; }
     bool commandPending() const { return started && seq.state==ArSeqWaiting; }
+    bool isStreaming() const { return streaming && !cleaning && seq.state==ArSeqUp; }
+    bool isDapReady() const { return isStreaming() && plan.dap_ready!=0; }
+    bool isProtVerified() const { return isStreaming() && plan.prot_verified!=0; }
+    uint32_t bsgIntervalMs() const { return plan.bsg_interval_ms; }
+    uint32_t bsgVoltageStepUv() const { return plan.bsg_voltage_step_uv; }
     void lost() {
         route.lost();
         if(started) abort(ArSeqErrDspDown,true);
@@ -206,6 +211,7 @@ private:
         const ArStep *steps=route.steps(cleaning,&n);
         if(cleaning) {
             ar_seq_init_cleanup(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,tokens,&plan,leftovers.handle);
+            seq.oob_handle=leftovers.oobHandle;
             Env::log("clearing the unconfirmed state of the last %s graph before this open",Route::kName);
         } else ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,tokens,&plan);
         Env::irqs(irqStart);
