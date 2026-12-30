@@ -190,7 +190,6 @@ class DpHotplug {
     // Offered is what the best link carries; the link runs as fast as the mode needs.
     const DpLink best = dp_train_detail::bestDpLink(pinLanes_, caps);
     DpExternalModes modes = buildDpExternalModes(edid, best, DpPixelFormat::Rgb8);
-    if (!modes.count) return DpHotplugStatus::NoMode;
     DpDscSinkCaps sink;
     DpExternalTiming beyond;
     for (size_t i = 0; compressed && caps.revision >= 0x14 && i < edid.modeCount; ++i) {
@@ -199,6 +198,8 @@ class DpHotplug {
       addCompressedModes(modes, edid, best, sink);
       break;
     }
+    // Reject only after probing DSC/FEC so DSC-only sinks remain discoverable.
+    if (!modes.count) return DpHotplugStatus::NoMode;
     size_t mode = pick(modes);
     DpLink link;
     if (modes.modes[mode].dsc) {
@@ -206,13 +207,36 @@ class DpHotplug {
         io.teardown();
         return activate(io, edid, false);
       }
+      if (link.rateKhz < best.rateKhz || link.lanes < best.lanes) {
+        const DpExternalTiming chosen = modes.modes[mode];
+        DpExternalModes trained = buildDpExternalModes(edid, link, DpPixelFormat::Rgb8);
+        if (sink.versionMinor) addCompressedModes(trained, edid, link, sink);
+        if (trained.count) {
+          size_t idx = 0;
+          while (idx < trained.count && trained.modes[idx] != chosen) ++idx;
+          modes = trained;
+          mode = (idx < trained.count) ? idx : pick(trained);
+        }
+      }
     } else {
       const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
       if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
       if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
         modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+        if (compressed && sink.versionMinor) addCompressedModes(modes, edid, training.link, sink);
         if (!modes.count) return DpHotplugStatus::NoMode;
         mode = pick(modes);
+      } else if (training.link.rateKhz < best.rateKhz || training.link.lanes < best.lanes) {
+        // Rebuild against the actual trained link so modes beyond the trained budget are not advertised.
+        const DpExternalTiming chosen = modes.modes[mode];
+        DpExternalModes trained = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+        if (compressed && sink.versionMinor) addCompressedModes(trained, edid, training.link, sink);
+        if (trained.count) {
+          size_t idx = 0;
+          while (idx < trained.count && trained.modes[idx] != chosen) ++idx;
+          modes = trained;
+          mode = (idx < trained.count) ? idx : pick(trained);
+        }
       }
       if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
       link = training.link;

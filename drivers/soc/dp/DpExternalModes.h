@@ -123,6 +123,8 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
 // promote the best native compressed mode to preferred.
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const DpDscSinkCaps &sink)
 {
+  if (!sink.versionMinor || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
+      edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
   uint32_t nativeW = 0, nativeH = 0, nativeArea = 0;
   for (size_t i = 0; i < edid.modeCount; ++i) {
     const DpTiming &t = edid.modes[i].timing;

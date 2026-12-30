@@ -1100,6 +1100,10 @@ struct HotplugSink : Sink {
       if (countReply == Aux::Ack) bytes[0] = sinkCount;
       return countReply;
     }
+    if (!streamOn && addr == kDpFecCapability && size == 1) {
+      bytes[0] = 0;
+      return Aux::Ack;
+    }
     if (addr == 0x202) CHECK(nextOffset == edid.size());
     return Sink::auxRead(addr, bytes, size);
   }
