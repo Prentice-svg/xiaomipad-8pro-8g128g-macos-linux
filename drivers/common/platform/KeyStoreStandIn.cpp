@@ -110,7 +110,7 @@ namespace piano_aks {
 constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;
 constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelUnlockBag = 12, kSelLockBag = 13;
 constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelVerifyPassword = 42, kSelCacheFlow = 160;
 // macOS 26C62 AppleKeyStore.framework uses selector 142 for the read-only internal-state query
 // (same 1-handle / bounded DER state contract as selectors 17 and 35) and selector 150 for a
 // zero-argument system-capability probe.
@@ -145,6 +145,7 @@ constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in a
 constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state query (selector 142)
 constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
 constexpr uint32_t kCapRefKey = 1u << 7;        // software EC/KEM reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc)
+constexpr uint32_t kCapVerify = 1u << 10;       // verify password for any account (selector 42: com.apple.keystore.device.verify)
 
 struct ClientRule {
     const char *entitlement;
@@ -173,6 +174,7 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
     {"com.apple.keystore.device", nullptr, false, kCapDevice},
+    {"com.apple.keystore.device.verify", nullptr, false, kCapVerify},
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
     {"com.apple.keystore.filevault", nullptr, false, kCapFileVault},
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
@@ -1658,19 +1660,103 @@ uint8_t *acmCredentialFrame(uint8_t *cmd, const uint8_t handle[kAcmHandleBytes],
     return cmd + 56;
 }
 
-IOReturn acmSendAddCredential(IOService *acm, uint8_t *cmd, size_t cmdLen)
+constexpr uint8_t kAcmCmdGetData = 0x29;                 // kCmdContextGetData (open to kernel in software mode)
+constexpr uint32_t kAcmPasswordDataTypes[] = {7, 5};     // LocalAuthentication storage: extractable (7), else "securely" (5)
+constexpr uint32_t kAcmMaxDataBytes = 256;               // size of both data slots
+constexpr size_t kAcmGetDataFrameBytes = 33;             // header 8, handle 16, type 4, size-only 1, param count 4
+constexpr size_t kMaxVerifyPackedBytes = 4 + 4 + kMaxSecretBytes + 4 + kAcmHandleBytes;
+
+IOService *acmCopyService()
 {
+    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
+    if (!matching)
+        return nullptr;
+    OSIterator *it = IOService::getMatchingServices(matching);
+    matching->release();
+    if (!it)
+        return nullptr;
+    IOService *acm = OSDynamicCast(IOService, it->getNextObject());
+    if (acm)
+        acm->retain();
+    it->release();
+    return acm;
+}
+
+IOReturn acmSendCommand(IOService *acm, uint8_t *cmd, size_t cmdLen, uint8_t *reply = nullptr,
+                        uint32_t *replyBytes = nullptr)
+{
+    if (!acm)
+        return kAksError;
     IOMemoryDescriptor *inDesc = IOMemoryDescriptor::withAddress(cmd, cmdLen, kIODirectionOut);
-    if (!inDesc)
+    IOMemoryDescriptor *outDesc =
+        inDesc && reply ? IOMemoryDescriptor::withAddress(reply, *replyBytes, kIODirectionIn) : nullptr;
+    if (!inDesc || (reply && !outDesc)) {
+        if (inDesc)
+            inDesc->release();
         return kIOReturnNoMemory;
-    uint32_t outLen = 0;
+    }
+    uint32_t outLen = reply ? *replyBytes : 0;
     AcmCommandContextV3 ctx{};
     ctx.callerPid = kAcmPrivilegedKernelPid;
     ctx.task = 0;
-    ctx.cmdId = kAcmCmdAddCredential;
-    const IOReturn rc = acm->callPlatformFunction("performCommandV3", true, inDesc, nullptr, &outLen, &ctx);
+    ctx.cmdId = cmd[4];
+    const IOReturn rc = acm->callPlatformFunction("performCommandV3", true, inDesc, outDesc, &outLen, &ctx);
     inDesc->release();
+    if (outDesc)
+        outDesc->release();
+    if (reply && rc == kIOReturnSuccess) {
+        if (outLen > *replyBytes)
+            return kAksError;
+        *replyBytes = outLen;
+    }
     return rc == kIOReturnSuccess ? kIOReturnSuccess : kAksError;
+}
+
+IOReturn acmSendAddCredential(IOService *acm, uint8_t *cmd, size_t cmdLen)
+{
+    return acmSendCommand(acm, cmd, cmdLen);
+}
+
+IOReturn acmReadPassword(const uint8_t handle[kAcmHandleBytes], uint8_t out[kAcmMaxDataBytes], size_t &outLen)
+{
+    outLen = 0;
+    IOService *acm = acmCopyService();
+    if (!acm)
+        return kAksError;
+    IOReturn rc = kAksError;
+    for (uint32_t type : kAcmPasswordDataTypes) {
+        uint8_t cmd[kAcmGetDataFrameBytes]{};
+        putLe32(cmd, kAcmMagicDrcs);
+        cmd[4] = kAcmCmdGetData;
+        cmd[7] = kAcmProtoVersion;
+        memcpy(cmd + 8, handle, kAcmHandleBytes);
+        putLe32(cmd + 24, type);
+        uint32_t n = kAcmMaxDataBytes;
+        rc = acmSendCommand(acm, cmd, sizeof(cmd), out, &n);
+        wipe(cmd, sizeof(cmd));
+        if (rc != kIOReturnSuccess)
+            break;
+        outLen = n;
+        if (n)
+            break;
+    }
+    acm->release();
+    return rc;
+}
+
+IOReturn acmAddPassphraseCredential(const uint8_t handle[kAcmHandleBytes], const uint8_t keybagUuid[kFvUuidBytes])
+{
+    IOService *acm = acmCopyService();
+    if (!acm)
+        return kAksError;
+    uint8_t cmd[kAcmCredFrameBytes + kAcmPasscodeDataBytes]{};
+    uint8_t *data = acmCredentialFrame(cmd, handle, kAcmCredTypePassphrase, kAcmPasscodeDataBytes);
+    putLe32(data, kAcmPasscodeFlagValidated);
+    memcpy(data + kAcmPasscodeUuidOff, keybagUuid, kFvUuidBytes);
+    const IOReturn rc = acmSendAddCredential(acm, cmd, sizeof(cmd));
+    wipe(cmd, sizeof(cmd));
+    acm->release();
+    return rc;
 }
 
 // Inject verified passphrase (type 1) and FileVault/SecureToken (type 10, required by BootPolicy /
@@ -1680,17 +1766,7 @@ IOReturn acmAddVerifiedCredentials(const uint8_t handle[kAcmHandleBytes], const 
                                    const uint8_t tokenUuid[kFvUuidBytes], const uint8_t *volumeUuid,
                                    size_t volumeUuidLen)
 {
-    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
-    if (!matching)
-        return kIOReturnNoMemory;
-    OSIterator *it = IOService::getMatchingServices(matching);
-    matching->release();
-    if (!it)
-        return kAksError;
-    IOService *acm = OSDynamicCast(IOService, it->getNextObject());
-    if (acm)
-        acm->retain();
-    it->release();
+    IOService *acm = acmCopyService();
     if (!acm)
         return kAksError;
 
@@ -2564,6 +2640,91 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     {
         proc_t process = current_proc();
         return process && csproc_get_platform_binary(process);
+    }
+
+    // aks_verify_password (selector 42): scalars (bag, memento, packed_addr, packed_len[, password_is_acm_ctx]).
+    // Packed payload: u32 count=2, then for each item: u32 len, bytes, zero-pad to 4 bytes.
+    //   item[0]: password bytes, or 16-byte ACM handle holding the password when scalar[4] != 0
+    //   item[1]: optional 16-byte ACM handle to receive validated passphrase credential (type 1)
+    // Used by Apple Account sign-in and LocalAuthentication dialogs on macOS 27.3.
+    IOReturn verifyPassword(IOExternalMethodArguments *args) const
+    {
+        const uint32_t count = args->scalarInputCount;
+        if ((count != 4 && count != 5) || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!deviceBagUser(args->scalarInput[0], uid))
+            return kAksNotFound;
+        if (!hasCap(kCapVerify | kCapDevice) && (!uid || uid != fUid))
+            return kIOReturnNotPermitted;
+        if (args->scalarInput[1])
+            return kAksNotFound;  // no memento of an earlier password is kept
+        const uint64_t packedLen = args->scalarInput[3];
+        if (packedLen < 12 || packedLen > kMaxVerifyPackedBytes)
+            return kIOReturnBadArgument;
+        uint8_t packed[kMaxVerifyPackedBytes]{};
+        if (copyin(static_cast<user_addr_t>(args->scalarInput[2]), packed, static_cast<size_t>(packedLen)) != 0) {
+            wipe(packed, sizeof(packed));
+            return kIOReturnBadArgument;
+        }
+        DerSlice items[2]{};
+        bool ok = getLe32(packed) == 2;
+        size_t at = 4;
+        for (uint32_t i = 0; ok && i < 2; ++i) {
+            if (at > packedLen || packedLen - at < 4) {
+                ok = false;
+                break;
+            }
+            const uint32_t len = getLe32(packed + at);
+            at += 4;
+            if (len > packedLen - at) {
+                ok = false;
+                break;
+            }
+            items[i] = {packed + at, len};
+            at += (static_cast<size_t>(len) + 3u) & ~static_cast<size_t>(3u);
+        }
+        if (!ok || (items[1].len && items[1].len != kAcmHandleBytes)) {
+            wipe(packed, sizeof(packed));
+            return kIOReturnBadArgument;
+        }
+        const bool passwordIsContext = count == 5 && args->scalarInput[4] != 0;
+        uint8_t held[kAcmMaxDataBytes]{};
+        const uint8_t *pw = items[0].data;
+        size_t pwLen = items[0].len;
+        IOReturn rc = kIOReturnSuccess;
+        if (passwordIsContext) {
+            if (items[0].len != kAcmHandleBytes) {
+                wipe(packed, sizeof(packed));
+                return kIOReturnBadArgument;
+            }
+            rc = acmReadPassword(items[0].data, held, pwLen);
+            pw = held;
+        } else if (pwLen > kMaxSecretBytes) {
+            wipe(packed, sizeof(packed));
+            return kIOReturnBadArgument;
+        }
+        if (rc == kIOReturnSuccess) {
+            ShadowHash hash;
+            const bool found = readShadowHash(uid, hash);
+            const bool matched = found && passwordMatches(pw, pwLen, hash);
+            wipe(&hash, sizeof(hash));
+            if (!matched) {
+                IOLog("AppleKeyStore: verify password for uid %u refused: %s\n", uid,
+                      found ? "the password does not match" : "no usable password record");
+                rc = kIOReturnNotPermitted;
+            } else if (items[1].len == kAcmHandleBytes) {
+                uint8_t uuid[kFvUuidBytes]{};
+                if (!userBagUuid(uid, uuid))
+                    rc = kAksError;
+                else
+                    rc = acmAddPassphraseCredential(items[1].data, uuid);
+                wipe(uuid, sizeof(uuid));
+            }
+        }
+        wipe(held, sizeof(held));
+        wipe(packed, sizeof(packed));
+        return rc;
     }
 
     // aks_lock_device: scalar bag; selector 32 locks at once.
@@ -3779,6 +3940,8 @@ public:
             args->scalarOutput[0] = 0;
             return kIOReturnSuccess;
         }
+        case kSelVerifyPassword:
+            return verifyPassword(args);
         case kSelRefKey:
             return refKeyOp(args);
         default:

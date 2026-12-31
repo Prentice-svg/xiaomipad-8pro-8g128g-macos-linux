@@ -23,14 +23,18 @@ def build(work):
     root = work / 'install'
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
 
-    def link(program, target, *frameworks):
-        obj = work / f'{program}.o'
+    def link(program, target, *frameworks, extra_sources=()):
+        objs = []
         target.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror', '-O2',
-                        '-fobjc-arc', '-fblocks',
-                        f'-DTOUCH_KEYBOARD_ID="{IDENTIFIER}"', f'-DTOUCH_KEYBOARD_PRODUCT="{NAME}"', f'-DTOUCH_KEYBOARD_APP="/{APP}"',
-                        '-c', source / f'{program}.m', '-o', obj], check=True)
-        subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', target, obj,
+        for src in (f'{program}.m', *extra_sources):
+            stem = Path(src).stem
+            obj = work / f'{program}_{stem}.o'
+            subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror', '-O2',
+                            '-fobjc-arc', '-fblocks',
+                            f'-DTOUCH_KEYBOARD_ID="{IDENTIFIER}"', f'-DTOUCH_KEYBOARD_PRODUCT="{NAME}"', f'-DTOUCH_KEYBOARD_APP="/{APP}"',
+                            '-c', source / src, '-o', obj], check=True)
+            objs.append(obj)
+        subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', target, *objs,
                         f'-F{sdk}/System/Library/PrivateFrameworks', *(v for f in ('Carbon', 'CoreFoundation', 'CoreGraphics', 'Foundation', 'IOKit', *frameworks)
                           for v in ('-framework', f)), '-lobjc', '-lSystem'], check=True)
         target.chmod(0o755)
@@ -51,7 +55,8 @@ def build(work):
 
     app = root / APP
     shutil.rmtree(app, ignore_errors=True)
-    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'InputMethodKit', 'QuartzCore', 'SkyLight')
+    link('TouchKeyboard', app / 'Contents/MacOS' / NAME, 'AppKit', 'ApplicationServices', 'InputMethodKit', 'QuartzCore', 'SkyLight',
+         extra_sources=('TouchAssist.m',))
     info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName=TITLE['en'], CFBundleExecutable=NAME, CFBundleIdentifier=IDENTIFIER,
                 CFBundleName=TITLE['en'], CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', LSUIElement=True,
                 InputMethodType='palette', ComponentInvisibleInSystemUI=True, InputMethodConnectionName=f'{IDENTIFIER}_Connection',

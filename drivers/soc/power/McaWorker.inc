@@ -482,6 +482,7 @@ static bool serviceControl(uint64_t now, bool ready) {
 
 static void beginQuiesceLocked(bool stop) {
     runtime.sleepHandover = !stop;
+    runtime.sleepAttachedBefore = polledOnline;
     runtime.sleepIclMa = runtime.sleepFccMa = 0;
     if (!stop) runtime.supervised = true;
     runtime.running = false;

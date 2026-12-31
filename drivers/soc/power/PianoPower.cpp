@@ -71,7 +71,8 @@ struct Runtime {
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
     bool sleepHandover, sleepAllowCharge, wakeReset;
-    uint32_t sleepIclMa, sleepFccMa, sleepEvent;
+    bool sleepAttachedBefore;
+    uint32_t sleepIclMa, sleepFccMa, sleepEvent, sleepCancelEvent;
     uint64_t resumeAt;
 #endif
 };
@@ -1232,9 +1233,23 @@ static bool pollDirectGauges(uint64_t now) {
     const bq27z561::CombinedPack combined = bq27z561::combinePacks(packs, 2);
     Sm8750ChargeContract c = session.contract;
     now = uptimeMs();
+    const bool wasPolledOnline = polledOnline;
     const bool externalOnline = directGaugeExternalOnline(c, now);
     polledOnline = externalOnline; // A failed pack read must not retrigger the same transition.
     if (!externalOnline) clearLastMcaReadings();
+    if (!wasPolledOnline && externalOnline) {
+        bool cancelSleep = false;
+        IOLockLock(runtime.lock);
+        if (runtime.sleepHandover && !runtime.sleepAttachedBefore && runtime.sleepCancelEvent != runtime.sleepEvent) {
+            runtime.sleepCancelEvent = runtime.sleepEvent;
+            cancelSleep = true;
+        }
+        IOLockUnlock(runtime.lock);
+        if (cancelSleep) {
+            const IOReturn cr = sm8750power::cancelSystemSleep("PianoPower", "external power arrived on the way into sleep");
+            IOLog("PianoPower: wake-on-plug: external power arrived on the way into sleep: sleep cancel %#x\n", unsigned(cr));
+        }
+    }
 
     PbmState &b = session.battery;
     bool valid = false;
@@ -1880,7 +1895,8 @@ static bool start(IOService *service) {
     runtime.events = runtime.controls = runtime.permitEpoch = runtime.permitPd = runtime.unsentRaise = 0;
     runtime.joined = runtime.running = runtime.supervised = runtime.pumpBusy = false;
     runtime.sleepHandover = runtime.sleepAllowCharge = runtime.wakeReset = false;
-    runtime.sleepIclMa = runtime.sleepFccMa = 0;
+    runtime.sleepAttachedBefore = false;
+    runtime.sleepIclMa = runtime.sleepFccMa = runtime.sleepCancelEvent = 0;
     runtime.resumeAt = 0;
 #endif
     IOLockUnlock(lock);
@@ -2081,8 +2097,9 @@ public:
                     IOLockLock(lock);
                     if (r.lifecycle.acceptsRequests()) {
                         r.sleepHandover = false;
+                        r.sleepAttachedBefore = false;
                         r.wakeReset = true;
-                        r.sleepIclMa = r.sleepFccMa = 0;
+                        r.sleepIclMa = r.sleepFccMa = r.sleepCancelEvent = 0;
                         ++r.events;
                         ++r.controls;
                         if (!r.running) r.resumeAt = pianopower::uptimeMs();

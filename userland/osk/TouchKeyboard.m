@@ -17,6 +17,7 @@
 #include "PadDevice.h"
 #include "OskSession.h"
 #include "TouchLayout.h"
+#import "TouchAssistObjc.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
@@ -311,6 +312,7 @@ static Keyboard *keyboard;
     PianoOskRise rise;
     __weak id focus;  // the controller of the client that has it
     NSRect caret;     // where, empty when the client does not tell
+    PianoTouchAssist *assist;
 }
 
 - (instancetype)init {
@@ -363,6 +365,23 @@ static Keyboard *keyboard;
         [self readMode];
     });
     [self readMode];
+    if (desktop) {
+        assist = [[PianoTouchAssist alloc] initWithLiveMonitors:YES];
+        __weak Keyboard *weakSelf = self;
+        assist.sendShortcut = ^(uint8_t modifiers, uint8_t usage) {
+            Keyboard *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            TouchReports out = {{{0, 0, {0}}}, 3};
+            out.report[0] = (TouchReport){modifiers, 0, {0}};
+            out.report[1] = (TouchReport){modifiers, 0, {usage}};
+            out.report[2] = (TouchReport){0, 0, {0}};
+            [strongSelf send:out];
+        };
+        assist.keyboardFrameProvider = ^NSRect {
+            Keyboard *strongSelf = weakSelf;
+            return strongSelf && strongSelf->shown ? strongSelf->panels[0].frame : NSZeroRect;
+        };
+    }
     return self;
 }
 
@@ -458,11 +477,23 @@ static void buttonsChanged(void *context, io_service_t service, natural_t type, 
         return;
     }
     NSString *name = note.name;
-    if ([name isEqual:NSWorkspaceWillSleepNotification]) [self resetInput:kInputSleep];
-    else if ([name isEqual:NSWorkspaceDidWakeNotification]) [self resetInput:kInputWake];
-    else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) [self resetInput:kInputResign];
-    else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) [self resetInput:kInputActivate];
-    else [self resetInput:[name isEqual:@"com.apple.screenIsLocked"] ? kInputLock : kInputUnlock];
+    if ([name isEqual:NSWorkspaceWillSleepNotification]) {
+        [assist setSessionAway:YES];
+        [self resetInput:kInputSleep];
+    } else if ([name isEqual:NSWorkspaceDidWakeNotification]) {
+        [assist setSessionAway:NO];
+        [self resetInput:kInputWake];
+    } else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) {
+        [assist setSessionAway:YES];
+        [self resetInput:kInputResign];
+    } else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) {
+        [assist setSessionAway:NO];
+        [self resetInput:kInputActivate];
+    } else {
+        const BOOL locked = [name isEqual:@"com.apple.screenIsLocked"];
+        [assist setSessionAway:locked];
+        [self resetInput:locked ? kInputLock : kInputUnlock];
+    }
 }
 
 - (BOOL)padEligible {
@@ -552,6 +583,7 @@ static bool sendPad(void *context, PadReport report) {
     since[key] = time;
     if (kTouchKeys[key].usage == kTouchHide || kTouchKeys[key].usage == kTouchPad) return;
     const uint8_t before = state.now.modifiers;
+    [assist notifyKeyboardTyped];
     [self send:touch_down(&state, key)];
     [self redraw:key from:before];
 }
