@@ -2,9 +2,11 @@
 // Origin: mccding/Snapdragon8Elite-Hackintosh PR #18 e28f14af drivers/PianoFingerprint/PianoFingerprintQtee.cpp
 #include "PianoFingerprintQtee.h"
 
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -119,30 +121,93 @@ bool Qtee::reserve(Region &region, uint32_t size, bool low) {
     const uint64_t mask = low ? 0xfffff000ULL : 0xfffffffff000ULL;
     auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, mask);
-    if (!memory) return false;
-    if (memory->prepare() != kIOReturnSuccess) {
+    if (memory) {
+        if (memory->prepare() == kIOReturnSuccess) {
+            IOByteCount extent = 0;
+            const auto pa = memory->getPhysicalSegment(0, &extent, kIOMemoryMapperNone);
+            auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
+            const bool regionOk = low
+                ? safeRegion(pa, size, gPhysBase, gPhysSize, true)
+                : (safeRegion(pa, size, gPhysBase, gPhysSize, false) || safeRegion(pa, size, gPhysBase, gPhysSize, true));
+            if (va && extent >= size && (pa & 0xfff) == 0 && regionOk) {
+                region.memory = memory;
+                region.va = va;
+                region.pa = pa;
+                region.size = size;
+                return true;
+            }
+            if (!low) {
+                IOLog("PianoFingerprint: reserve reject pa=%#llx size=%#x low=%u base=%#lx span=%#lx\n",
+                      static_cast<unsigned long long>(pa), size, unsigned(low), gPhysBase, gPhysSize);
+            }
+            memory->complete();
+        }
         memory->release();
+    }
+    if (!low || carvedPayloadInUse_) {
+        if (low) {
+            IOLog("PianoFingerprint: carved reserve fail size=%#x busy=%u pa=0x0\n",
+                  size, unsigned(carvedPayloadInUse_));
+        }
         return false;
     }
-    IOByteCount extent = 0;
-    const auto pa = memory->getPhysicalSegment(0, &extent, kIOMemoryMapperNone);
-    auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
-    if (!va || extent < size || (pa & 0xfff) || !safeRegion(pa, size, gPhysBase, gPhysSize, low)) {
-        memory->complete();
-        memory->release();
+
+    uint64_t carvedPa = 0;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        if (OSData *kept = OSDynamicCast(OSData, chosen->getProperty("darwinboot-memory-outside-kept"))) {
+            const auto *bytes = static_cast<const uint8_t *>(kept->getBytesNoCopy());
+            const uint32_t len = kept->getLength();
+            for (uint32_t off = 0; off + 16 <= len; off += 16) {
+                const uint64_t base = wire::get64(bytes + off);
+                const uint64_t span = wire::get64(bytes + off + 8);
+                if ((base & 0xfffULL) == 0 && span >= size && safeRegion(base, size, gPhysBase, gPhysSize, true)) {
+                    carvedPa = base;
+                    break;
+                }
+            }
+        }
+        chosen->release();
+    }
+    if (!carvedPa) {
+        IOLog("PianoFingerprint: carved reserve fail size=%#x busy=%u pa=0x0\n",
+              size, unsigned(carvedPayloadInUse_));
         return false;
     }
-    region.memory = memory;
-    region.va = va;
-    region.pa = pa;
+
+    auto *desc = IOMemoryDescriptor::withPhysicalAddress(carvedPa, size, kIODirectionInOut);
+    if (!desc) return false;
+    if (desc->prepare() != kIOReturnSuccess) {
+        desc->release();
+        return false;
+    }
+    auto *map = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache);
+    if (!map || !map->getVirtualAddress()) {
+        if (map) map->release();
+        desc->complete();
+        desc->release();
+        return false;
+    }
+    region.carvedDesc = desc;
+    region.carvedMap = map;
+    region.va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+    region.pa = carvedPa;
     region.size = size;
+    carvedPayloadInUse_ = true;
+    IOLog("PianoFingerprint: carved reserve ok pa=%#llx size=%#x\n",
+          static_cast<unsigned long long>(carvedPa), size);
     return true;
 }
 
 bool Qtee::preallocateTaBuffer(uint32_t bytes) {
     const bool ok = reserve(stagedTa_, wire::sharedBytes(bytes), false);
+    if (ok) {
+        stagedTa_.capacity = stagedTa_.size;
+        stagedTa_.returnToStagedTa = true;
+    }
     reserve(stagedInvoke_, wire::kInvokeBytes, false);
     reserve(stagedGpfs_, wire::sharedBytes(wire::kGpfsBytes), false);
+    reserve(stagedCallback_, wire::sharedBytes(wire::kCallbackBytes), false);
+    reserve(stagedFs_, wire::sharedBytes(wire::kFsBytes), false);
     return ok;
 }
 
@@ -154,12 +219,16 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
     if (usage == Usage::TaImage) staged = &stagedTa_;
     if (usage == Usage::Shared && size == wire::kInvokeBytes) staged = &stagedInvoke_;
     if (usage == Usage::Shared && size == wire::sharedBytes(wire::kGpfsBytes)) staged = &stagedGpfs_;
-    if (staged && staged->size >= size) {
+    if (usage == Usage::Shared && size == wire::sharedBytes(wire::kCallbackBytes)) staged = &stagedCallback_;
+    if (usage == Usage::Shared && size == wire::sharedBytes(wire::kFsBytes)) staged = &stagedFs_;
+    if (staged && staged->inUse() && (staged->capacity ? staged->capacity : staged->size) >= size) {
         region = *staged;
         *staged = {};
         region.size = size;
     } else if (!reserve(region, size, usage == Usage::Payload)) {
         lastResult_ = -ENOMEM;
+        IOLog("PianoFingerprint: allocate fail usage=%u size=%#x scm=%d res=%d\n",
+              unsigned(usage), size, lastScm_, lastResult_);
         return false;
     }
 
@@ -177,6 +246,8 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
         region.bridged = true;
         return true;
     }
+    IOLog("PianoFingerprint: allocate fail usage=%u size=%#x scm=%d res=%d\n",
+          unsigned(usage), size, lastScm_, lastResult_);
     if (result.status > 0) {
         region.pinned = true;
         faulted_ = true;
@@ -204,8 +275,29 @@ void Qtee::destroy(Region &region) {
     }
     wire::wipe(region.va, region.size);
     sync(region.va, region.size);
-    region.memory->complete();
-    region.memory->release();
+    if (region.returnToStagedTa && !stagedTa_.inUse()) {
+        stagedTa_ = region;
+        stagedTa_.bridge = 0;
+        stagedTa_.bridged = false;
+        stagedTa_.object = 0;
+        stagedTa_.mapping = 0;
+        stagedTa_.mapRefs = 0;
+        stagedTa_.objectRefs = 0;
+        stagedTa_.retired = false;
+        stagedTa_.size = stagedTa_.capacity;
+        stagedTa_.returnToStagedTa = true;
+        region = {};
+        return;
+    }
+    if (region.carvedDesc) {
+        if (region.carvedMap) region.carvedMap->release();
+        region.carvedDesc->complete();
+        region.carvedDesc->release();
+        carvedPayloadInUse_ = false;
+    } else {
+        region.memory->complete();
+        region.memory->release();
+    }
     region = {};
 }
 
@@ -568,9 +660,12 @@ void Qtee::shutdown() {
 }
 
 void Qtee::releasePreallocatedTaBuffer() {
+    stagedTa_.returnToStagedTa = false;
     destroy(stagedTa_);
     destroy(stagedInvoke_);
     destroy(stagedGpfs_);
+    destroy(stagedCallback_);
+    destroy(stagedFs_);
 }
 
 } // namespace pianofp

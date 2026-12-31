@@ -28,11 +28,13 @@ public:
 private:
     struct Region {
         IOBufferMemoryDescriptor *memory;
+        IOMemoryDescriptor *carvedDesc;
+        IOMemoryMap *carvedMap;
         uint8_t *va;
         uint64_t pa, bridge;
-        uint32_t size, object, mapping, mapRefs, objectRefs;
-        bool bridged, retired, pinned;
-        bool inUse() const { return memory != nullptr; }
+        uint32_t size, capacity, object, mapping, mapRefs, objectRefs;
+        bool bridged, retired, pinned, returnToStagedTa;
+        bool inUse() const { return memory != nullptr || carvedDesc != nullptr; }
     };
     struct Listener {
         uint32_t flag, id, callback, size;
@@ -41,7 +43,7 @@ private:
     };
 
     Region in_ = {}, out_ = {}, regions_[16] = {};
-    Region stagedTa_ = {}, stagedInvoke_ = {}, stagedGpfs_ = {};
+    Region stagedTa_ = {}, stagedInvoke_ = {}, stagedGpfs_ = {}, stagedCallback_ = {}, stagedFs_ = {};
     Listener listeners_[3] = {
         {PianoFpListenerFs, wire::kFsId, wire::kFsCbo, wire::kFsBytes, nullptr, false},
         {PianoFpListenerGpfs, wire::kGpfsId, wire::kGpfsCbo, wire::kGpfsBytes, nullptr, false},
@@ -54,7 +56,7 @@ private:
     uint32_t env_ = 0, loader_ = 0, registration_ = 0, controller_ = 0;
     uint32_t objectSerial_ = 0, mapSerial_ = 0, sequence_ = 1, callbacks_ = 0;
     int32_t lastScm_ = 0, lastResult_ = 0;
-    bool available_ = false, faulted_ = false, controllerReady_ = false;
+    bool available_ = false, faulted_ = false, controllerReady_ = false, carvedPayloadInUse_ = false;
 
     bool allocate(Region &, uint32_t size, Usage usage = Usage::Shared);
     bool reserve(Region &, uint32_t size, bool low);

@@ -34,6 +34,9 @@ display-scale = 2
 boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
 mac-address-wifi0 = "025049414e01"
+# 1 MiB sub-4 GiB pil-tail slice (0x9f700000..0x9f800000) excluded from XNU outside-memory
+# adoption so PianoFingerprint has a dedicated physically contiguous sub-4 GiB QTEE payload buffer.
+darwinboot-memory-outside-kept = "0000709f000000000000100000000000"
 
 # Development boot policy for the native macOS system image (see SECURITY.md). lp-sip0 = 2 leaves
 # SIP's filesystem protection off. lp-sip1 = 1 leaves the root volume unauthenticated: no Apple-signed
