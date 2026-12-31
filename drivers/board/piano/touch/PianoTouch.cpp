@@ -2061,7 +2061,9 @@ void PianoTouch::gestures(uint64_t now)
       fTrackpad.frame(fTracker, fRotation.shown, now, accepting, fTrackpadBuf->out);
       deliverTrackpad(fTrackpadBuf->out, now);
     }
-    if (!inputQuiescing() && fFourTap.step(fTracker, now)) {
+    // 4-finger double-tap mode switch is disabled by default to prevent accidental lockout during handheld use;
+    // manual switching remains available via `sysctl -w machdep.piano_touch_mode=0|1`.
+    if (false && !inputQuiescing() && fFourTap.step(fTracker, now)) {
       nextMode = wasTrackpad ? kTouchModeDirect : kTouchModeTrackpad;
       notifyMode = switchTouchModeLocked(nextMode, "4-finger double-tap");
     }
