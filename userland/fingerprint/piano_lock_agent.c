@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <syslog.h>
+#include <time.h>
 #include <uuid/uuid.h>
 #include <unistd.h>
 
@@ -19,6 +20,8 @@ typedef void (*SACLockScreenImmediateFn)(void);
 
 static io_connect_t g_root_port = IO_OBJECT_NULL;
 static SACLockScreenImmediateFn g_sac_lock = NULL;
+static int g_sac_is_switch = 0;
+static uint64_t g_last_switch_ms = 0;
 static int g_locked_before_sleep = 0;
 static int g_sent_locked = -1;
 // Only the root installer publishes this identity. Never trust plist arguments
@@ -50,13 +53,22 @@ static void load_sac_lock(void) {
     for (int i = 0; paths[i]; ++i) {
         void *handle = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
         if (!handle) continue;
+        // Prefer SACSwitchToLoginWindow so locking shows EldenUnlock's 6-digit PIN UI
+        // instead of the native keyboardless screensaver password field.
+        void *sw = dlsym(handle, "SACSwitchToLoginWindow");
+        if (sw) {
+            g_sac_lock = (SACLockScreenImmediateFn)sw;
+            g_sac_is_switch = 1;
+            return;
+        }
         void *sym = dlsym(handle, "SACLockScreenImmediate");
         if (sym) {
             g_sac_lock = (SACLockScreenImmediateFn)sym;
+            g_sac_is_switch = 0;
             return;
         }
     }
-    syslog(LOG_ERR, "piano-lock-agent: SACLockScreenImmediate not found");
+    syslog(LOG_ERR, "piano-lock-agent: neither SACSwitchToLoginWindow nor SACLockScreenImmediate found");
 }
 
 static int session_flag(CFDictionaryRef state, CFStringRef key) {
@@ -102,13 +114,20 @@ static void notify_daemon(int locked, int force) {
     if (result == FP_SUCCESS) g_sent_locked = locked ? 1 : 0;
 }
 
+static uint64_t monotonic_ms(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ull;
+}
+
 static void lock_screen_now(int wait_for_lock) {
     if (!g_sac_lock || !configured_owner()) return;
+    uint64_t now = monotonic_ms();
+    if (g_sac_is_switch && g_last_switch_ms && now - g_last_switch_ms < 2500ull) return;
+    g_last_switch_ms = now;
     g_sac_lock();
     if (!wait_for_lock) return;
     for (int i = 0; i < 25; ++i) {
         int on_console = 0, locked = 0;
-        if (session_state(&on_console, &locked) && locked) break;
+        if (session_state(&on_console, &locked) && (g_sac_is_switch ? !on_console : locked)) break;
         // PR 18 piano_lock_agent.c samples at 20 ms for up to half a second.
         usleep(20000);
     }
@@ -122,6 +141,11 @@ static void sample(CFRunLoopTimerRef timer, void *unused) {
     int on_console = 0, locked = 0;
     if (!session_state(&on_console, &locked)) return;
     if (!on_console) { g_sent_locked = -1; return; }
+    if (locked && g_sac_is_switch) {
+        syslog(LOG_NOTICE, "piano-lock-agent: native screen lock detected, switching to PIN LoginWindow");
+        lock_screen_now(0);
+        return;
+    }
     notify_daemon(locked, refresh);
 }
 
@@ -130,8 +154,15 @@ static void screen_note(CFNotificationCenterRef center, void *observer, CFNotifi
     (void)center; (void)observer; (void)object; (void)userInfo;
     int on_console = 0, locked = 0;
     if (!session_state(&on_console, &locked) || !on_console) return;
-    if (CFEqual(name, CFSTR("com.apple.screenIsLocked"))) notify_daemon(1, 1);
-    else if (CFEqual(name, CFSTR("com.apple.screenIsUnlocked"))) notify_daemon(locked, 1);
+    if (CFEqual(name, CFSTR("com.apple.screenIsLocked"))) {
+        if (g_sac_is_switch) {
+            syslog(LOG_NOTICE, "piano-lock-agent: com.apple.screenIsLocked -> switching to PIN LoginWindow");
+            lock_screen_now(0);
+        }
+        notify_daemon(1, 1);
+    } else if (CFEqual(name, CFSTR("com.apple.screenIsUnlocked"))) {
+        notify_daemon(locked, 1);
+    }
 }
 
 static void wake_check_timer(CFRunLoopTimerRef timer, void *info) {
