@@ -37,6 +37,8 @@
 #include "../CopyRows.h"
 #include "GopCompose.h"
 #include "GopScale.h"
+#include "GopExternal.h"
+#include "GopSwapQueue.h"
 #include "GopFrameInfo.h"
 #include "SurfacePixels.h"
 #include "GopRefresh.h"
@@ -211,6 +213,16 @@ static void testSurfacePixels()
   // The panel's, as WindowServer makes them: what Mesa's fdl6_layout_image and Linux's dpu_formats.c give for 3200 x 2136 in 4 bytes a pixel.
   constexpr SurfacePixels frame = surfacePixels({0, 3200, 2136, 12800, 4, 1, 2, 1, 27787264});
   static_assert(frame.offset == 0x22000 && frame.flagsBytes == 0x22000 && frame.flagsBytesPerRow == 256 && frame.bytesPerRow == 12800);
+  static_assert(surfaceUsesTenBitBgra(kFormatBGRALossless, frame));
+  static_assert(!surfaceUsesTenBitBgra(kFormatBGRA, frame) && !surfaceUsesTenBitBgra(fourcc('&', 'w', '3', 'r'), frame));
+  static_assert(!surfaceUsesTenBitBgra(kFormatBGRALossless, rows));
+  // 27.3's metadata plane and an allocation one byte short of all UBWC tiles both leave the compositor in BGRA8.
+  constexpr SurfacePixels duo = surfacePixels({0, 3200, 2136, 12800, 4, 1, SurfaceCompressionAgx, 2, 27787264});
+  constexpr SurfacePixels shortFrame = surfacePixels({0, 3200, 2136, 12800, 4, 1, SurfaceCompressionAgx, 1, 27582463});
+  for (const SurfacePixels &plain : {duo, shortFrame}) {
+    CHECK(!surfaceUsesTenBitBgra(kFormatBGRALossless, plain) && !plain.flagsBytes && !plain.flagsBytesPerRow);
+    CHECK(plain.offset == 0 && plain.bytesPerRow == 12800 && plain.bytesPerPixel == 4);
+  }
   constexpr SurfacePixels wide = surfacePixels({0, 40, 40, 512, 8, 1, 2, 1, 80000000});
   static_assert(wide.offset == 0 && wide.bytesPerRow == 512 && !wide.flagsBytesPerRow);
   static_assert(surfacePixels({0, 330, 201, 0, 4, 1, 1, 2, 80000000}).bytesPerRow == 1344);   // IOSurface knows no row length
@@ -2382,13 +2394,13 @@ static void testRefreshContract()
     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
-    for (const unsigned hz : {90u, 144u}) {
+    for (const unsigned hz : {24u, 25u, 90u, 144u}) {
         CHECK(fixedAttributes(hz, toAbs, w));
         CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
         CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
-    CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    CHECK(!fixedAttributes(23, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
     // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
     const uint64_t P = 200000;
     CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed
@@ -2410,6 +2422,17 @@ static void testRefreshContract()
         due = next;
     }
     CHECK(prev == P * 1200 && due == P * 1201);
+}
+
+static void testModes()
+{
+    using namespace goprefresh;
+    CHECK(timingScore(3, 0) > timingScore(3, 1) && timingScore(3, 1) > timingScore(3, 2) && timingScore(3, 2) > 0);
+    const ModeBlock mode = {0, 100, 1001, {}};
+    uint8_t bytes[44];
+    memcpy(bytes, &mode, sizeof mode);
+    for (unsigned i = 0; i < sizeof bytes; ++i)
+        CHECK(bytes[i] == (i == 4 ? 100 : i == 8 ? 1001 & 0xff : i == 9 ? 1001 >> 8 : 0));
 }
 
 // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
@@ -2709,6 +2732,65 @@ static void testVsyncBlankRace()
   CHECK(enabled && calls == 3);
 }
 
+static void testExternalStrip()
+{
+  Pipeline pipe;
+  Connector connector;
+  Slot slot;
+  Busy busy;
+  InFlight<int, 4> queue;
+  decltype(queue)::Entry e;
+  int old = 0, next = 0;
+  auto admit = [&](int *surface) {
+    SwapLayers layers{};
+    layers.mask = 1;
+    layers.surface[0] = surface;
+    LayerChange change;
+    const Job job = pipe.swapJob(layers, true, &change);
+    const auto a = admitSwap(slot, busy, job, change, kDeferAlways);
+    queue.push({surface, 1, a.waitSerial});
+    pipe.pending = true;
+  };
+  admit(&old);
+  promoteSlotForWake(slot, true);
+  CHECK(slot.busy && pipe.pending);
+  const auto detached = connector.strip(slot, busy, queue);
+  CHECK(detached.base == &old && !slot.busy);
+  promoteSlotForWake(slot, true);
+  Job worker;
+  CHECK(!takeJob(slot, busy, &worker));
+  CHECK(queue.popDone(0, 0, &e) && e.dropped && e.swap == &old);
+  ++*e.swap;
+  pipe.swapDone(false);
+  CHECK(!pipe.pending && !queue.popDone(0, 0, &e) && old == 1);
+
+  admit(&old);
+  CHECK(takeJob(slot, busy, &worker));
+  const auto beforeGpu = connector.generation;
+  connector.freeze();
+  CHECK(!connector.submit(beforeGpu) && !connector.submit(connector.generation));
+  CHECK(queue.count == 1 && worker.base == &old && old == 1);
+  connector.frozen = false;
+  CHECK(!connector.submit(beforeGpu));
+  CHECK(!connector.strip(slot, busy, queue).base);
+  CHECK(!queue.popDone(0, 0, &e) && worker.base == &old);
+  admit(&next);
+  CHECK(!connector.submit(beforeGpu));   // producer of the old job just finished
+  uint64_t done = 0;
+  CHECK(finishJob(busy, &done, queue.front().serial));
+  CHECK(queue.popDone(done, 0, &e) && e.dropped && e.swap == &old);
+  ++*e.swap;
+  CHECK(!queue.popDone(done, 0, &e) && old == 2);
+  CHECK(takeJob(slot, busy, &worker) && worker.base == &next && connector.submit(connector.generation));
+  connector.freeze();
+  CHECK(connector.submitting && !connector.submit(connector.generation));
+  connector.submitting = false;
+  connector.frozen = false;
+  CHECK(finishJob(busy, &done, queue.front().serial));
+  CHECK(queue.popDone(done, 0, &e) && !e.dropped && e.swap == &next && queue.empty());
+  CHECK(!connector.strip(slot, busy, queue).base && !queue.popDone(done, 0, &e));
+}
+
 static void testBlank()
 {
   CHECK(goprefresh::allowDpuVsyncActivity(false));
@@ -2749,18 +2831,220 @@ static void testBlank()
   CHECK(shown.flip && !shown.refresh && shown.frameDamage.empty());
   CHECK(!takeJob(slot, busy, &shown));
 }
+// A display on the USB-C port, as IOMobileFramebuffer is told of it.
+static void testExternal()
+{
+  using namespace gopexternal;
+  const Sm8750DpDisplay none = nothing(1000);
+  CHECK(none.count == 1 && sm8750DpuMixers(none.modes[0].timing) == 1 && hertz(none.modes[0]) == 60 && !findMode(none, 1001));
+  Sm8750DpDisplay d;
+  memcpy(d.vendor, "DEL", 4);
+  d.product = 0xa11e;
+  d.serial = 0x4c34b1;
+  d.week = 43;
+  d.year = 2019;
+  d.widthMm = 600;
+  d.heightMm = 340;
+  d.count = 3;
+  d.modes[0] = {{2560, 48, 32, 80, 1440, 3, 5, 33, 241500, false, true}, 1000, 3928919};   // 59.95 Hz
+  d.modes[1] = {{3840, 48, 32, 80, 1080, 3, 5, 23, 266500, false, true}, 1001, 60u << 16};
+  d.modes[2] = {{1920, 88, 44, 148, 1080, 4, 5, 36, 148500, false, false}, 1002, 60u << 16};
+  CHECK(vendorNumber(d.vendor) == 0x10ac);
+  CHECK(hertz(d.modes[0]) == 60);
+  CHECK(findMode(d, 1002) == &d.modes[2] && !findMode(d, 999) && !findMode(d, 1003));
+  CHECK(largest(d).width == 3840 && largest(d).height == 1440);
+  CHECK(settled(true, kSm8750DpuFlipSize) && settled(true, kSm8750DpuFlipFormat));
+  for (uint32_t result = 0; result <= kSm8750DpuFlipResults; ++result) { // include an unknown result
+    const bool transient = result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch;
+    CHECK(retryFlip(kSm8750DpuPanel, result) == (transient || result == kSm8750DpuFlipPaused));
+    CHECK(retryFlip(kSm8750DpuExternal, result) == transient);
+    CHECK(settled(true, result) == !transient);
+    CHECK(settled(false, result)); // black, even on a missed latch or a busy slot
+  }
+  char id[37], other[37];
+  uuid(d, id);
+  CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
+  d.serial++;
+  uuid(d, other);
+  CHECK(strcmp(id, other));
+  // The output starts while a swap waits: its frame is brought again behind it, and nothing when there is none.
+  Pipeline pipe;
+  LayerChange change;
+  Job again;
+  CHECK(!pipe.currentJob(&again));
+  SwapLayers swap;
+  swap.mask = 1;
+  swap.surface[0] = &pipe;
+  const Job first = pipe.swapJob(swap, true, &change);
+  pipe.pending = true;
+  CHECK(!pipe.forcedRefreshJob(&again) && pipe.currentJob(&again));
+  CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
+}
+
+// Model the checked TAILQ_REMOVE in 26C62. Free each request immediately
+// so ASan catches a loop that follows the old head after completion.
+template<bool unwired>
+static void testQueueDrop()
+{
+    struct Ref { unsigned completed = 0, released = 0; };
+    struct Swap {
+        Swap *next = nullptr, **prev = nullptr;
+        unsigned state = 0, reasons = 0;
+        Ref *fence[kLayers] = {}, *surface[kLayers] = {};
+    };
+    Swap *first = nullptr, **last = &first, *current = nullptr;
+    unsigned dropped = 0, familyDrops = 0, finished = 0;
+    auto append = [&] {
+        auto *s = new Swap;
+        s->prev = last;
+        *last = s;
+        last = &s->next;
+        return s;
+    };
+    auto remove = [&](Swap *s) {
+        CHECK(*s->prev == s);
+        if (s->next)
+            s->next->prev = s->prev;
+        else
+            last = s->prev;
+        *s->prev = s->next;
+    };
+    auto *bad = append();
+    remove(bad);
+    CHECK(*bad->prev != bad); // the old drop would trap here
+    delete bad;
+
+    auto retire = [&](Swap *s, unsigned state) {
+        CHECK(!current && s->state == state);
+        s->reasons |= 1;
+        Ref fences[kLayers], surfaces[kLayers];
+        if (unwired) {
+            for (unsigned i = 0; i < kLayers; ++i) {
+                s->fence[i] = &fences[i];
+                s->surface[i] = &surfaces[i];
+                gopswap::clearLayer(s->fence[i], s->surface[i],
+                    [](Ref *r) { CHECK(!r->released); ++r->completed; },
+                    [](Ref *r) { CHECK(!r->released); ++r->released; });
+            }
+        }
+        current = s;
+        CHECK(current->reasons & 1);
+        for (unsigned i = 0; unwired && i < kLayers; ++i) {
+            CHECK(!current->fence[i] && !current->surface[i]);
+            CHECK(fences[i].completed == 1 && fences[i].released == 1);
+            CHECK(surfaces[i].released == 1);
+        }
+        ++finished;
+        delete current;
+        current = nullptr;
+        ++dropped;
+    };
+    for (unsigned i = 0; i < 4; ++i) append()->reasons = i;
+    while (first) {
+        auto *s = first;
+        CHECK(!gopswap::take<unwired>(true, [&] { remove(s); }, [&] {
+            if (unwired) {
+                CHECK(*s->prev != s && !s->state);
+                s->state = 9;
+            } else {
+                s->reasons |= 1;
+                ++familyDrops;
+                remove(s);
+            }
+            retire(s, unwired ? 9 : 0);
+        }));
+    }
+    CHECK(!current && last == &first && dropped == 4 && finished == 4);
+    CHECK(familyDrops == (unwired ? 0u : 4u));
+    // Supersession and connector stripping retire already programmed swaps.
+    for (unsigned i = 0; i < 2; ++i) {
+        auto *s = append();
+        s->reasons = 8;
+        CHECK(gopswap::take<unwired>(false, [&] { remove(s); }, [] { CHECK(false); }));
+        s->state = 2;
+        retire(s, 2);
+        CHECK(!current && !first && dropped == 5 + i && finished == dropped);
+    }
+}
+
+static void testNativeRecovery()
+{
+  // NativeRequired stops replay of the scaled frame. The boot latch has its own retry.
+  CHECK(!gopexternal::retryFlip(kSm8750DpuPanel, kSm8750DpuFlipNativeRequired));
+  gopscale::NativeRecovery delayed;
+  unsigned notifications = 0;
+  delayed.recover(true, [] { return false; }, [&] { ++notifications; });
+  CHECK(delayed.required && delayed.pending && notifications == 1);
+  delayed.recover(false, [] { return true; }, [&] { ++notifications; });
+  CHECK(delayed.required && !delayed.pending && notifications == 1);
+
+  gopscale::NativeRecovery recovery;
+  gopscale::NativePublication publication;
+  unsigned boots = 0, publications = 0, submissions = 0;
+  const auto whole = panelRect(3200, 2136);
+  Pipeline pipe;
+  PanelState panel;
+  int image = 0;
+  auto produce = [&](unsigned fraction, unsigned scale) {
+    SwapLayers swap{};
+    swap.mask = 1;
+    swap.surface[0] = &image;
+    swap.geometry = {fraction == 1 && scale == 1 ? whole : panelRect(2560, 1708), whole};
+    LayerChange change;
+    return pipe.swapJob(swap, true, &change);
+  };
+  const Job scaled = produce(4, 4);
+  CHECK(gopscale::plan(panel, scaled, scaled.geometry, {}, whole, true, true, false, false).tryFlip);
+  recovery.recover(true, [&] { ++boots; return true; }, [&] { publication.pending = true; });
+  pipe.swapDone(false);
+  CHECK(recovery.required && !recovery.pending && publication.pending);
+  unsigned fraction = 4, scale = 4;
+  auto tick = [&] {
+    publication.service([&](unsigned minFraction, unsigned maxScale) {
+      if (++publications == 1) return false;
+      fraction = minFraction;
+      scale = maxScale;
+      return true;
+    }, [&] {
+      CHECK(!publication.pending);
+      const Job next = produce(fraction, scale);
+      const bool scaledAgain = !gopscale::identity(next.geometry, whole.w, whole.h, whole.w, whole.h);
+      const Plan draw = gopscale::plan(panel, next, next.geometry, {}, whole, scaledAgain, true,
+                                       recovery.pending, false, true, recovery.required);
+      CHECK(!scaledAgain && draw.tryFlip);
+      commitJob(panel, draw, draw.tryFlip, {});
+      pipe.swapDone(draw.tryFlip);
+      ++submissions;
+    });
+  };
+  tick();
+  CHECK(publication.pending && !submissions && !panel.flipped);
+  CHECK(!gopscale::plan(panel, scaled, scaled.geometry, {}, whole, true, true, false, false, true, recovery.required).tryFlip);
+  for (bool hw : {false, true}) {
+    const auto vbl = goprefresh::chooseVblSource(hw, false, true, true, 0, publication.pending, false, false, false);
+    CHECK(!vbl.idleStopped && (hw ? vbl.keepHwVsync : vbl.armSoftTimer));
+  }
+  for (unsigned i = 0; i < 120; ++i) tick();
+  CHECK(panel.flipped && !publication.pending && boots == 1 && publications == 2 && submissions == 1);
+}
 
 int main()
 {
+  testNativeRecovery();
+    testQueueDrop<true>();
+    testQueueDrop<false>();
     testVsyncBlankRace();
+    testExternalStrip();
     testBlank();
     testPresentationContent();
     testRefreshContract();
+    testModes();
     testVsyncPacing();
     testPeriodTracker();
     testTimedPresent();
     testColorLog();
     testFrameInfo();
+    testExternal();
   testGeometry();
   testParallelRows();
   testPixels();

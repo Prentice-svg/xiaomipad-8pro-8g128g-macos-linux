@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano-osk: event-driven LaunchAgent that shows macOS's native Accessibility
-// Keyboard when neither the magnetic keyboard cover nor an external physical
-// keyboard is attached, and hides it when a physical keyboard is attached.
-//
+// piano-osk owns keyboard visibility and the per-user AutoShow preference.
+// Unlocked Aqua accepts PianoStatus requests. LoginWindow and locked Aqua
+// always reopen without hardware. Unlock removes a lock-only keyboard.
 // Runs in both LoginWindow and Aqua sessions via org.piano.osk.plist. Event-driven, with zero polling:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - External keyboard IOHIDDevice arrival/termination (PrimaryUsage 0x01/0x06)
@@ -10,7 +9,6 @@
 //
 // Diagnostics:
 //   piano-osk --probe | --once | --stderr
-#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -19,6 +17,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <os/log.h>
+#include <notify.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,7 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#import <CoreGraphics/CGSession.h>
 #include "OskPolicy.h"
+#import "OskMessages.h"
 
 _Static_assert(PIANO_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
                    PIANO_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
@@ -53,7 +54,6 @@ typedef struct {
     UABoolGetFn isRunning;
     UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
-    UABoolGetFn outsideLoginWindow;
     char error[160];
 } UaBackend;
 
@@ -66,15 +66,15 @@ typedef struct {
     char ioClass[128];
     char transport[64];
     char product[128];
+    char serial[16];
 } ExternalKeyboard;
 
 static os_log_t gLog;
 static bool gStderr = false;
 static bool gRunning = false;
-static bool gEldenInstalled = false;
-static bool gScreenLocked = false;
 static UaBackend gUa;
 static PianoOskPolicy gPolicy;
+static bool gLoginWindow;
 
 static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
@@ -119,7 +119,6 @@ static bool loadUaBackend(void) {
         gUa.isRunning = isRun;
         gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
-        gUa.outsideLoginWindow = (UABoolGetFn)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
         return true;
     }
     snprintf(gUa.error, sizeof(gUa.error),
@@ -128,8 +127,7 @@ static bool loadUaBackend(void) {
 }
 
 static const char *sessionName(void) {
-    if (!gUa.outsideLoginWindow) return "unknown";
-    return gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
+    return gLoginWindow ? "loginwindow" : "aqua";
 }
 
 static bool readBoolProperty(io_service_t service, CFStringRef key, bool *out) {
@@ -223,6 +221,16 @@ static void hidInspectUsages(io_service_t service,
     CFRelease(pairs);
 }
 
+// Follow the provider chain only for a keyboard with no inherited transport.
+// An unavailable parent leaves the normal physical keyboard fallback intact.
+static bool underUserResources(io_service_t service) {
+    io_registry_entry_t parent;
+    if (IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) != KERN_SUCCESS) return false;
+    const bool found = IOObjectConformsTo(parent, "IOUserResources") || underUserResources(parent);
+    IOObjectRelease(parent);
+    return found;
+}
+
 static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool *hasUsage, bool *isExternal) {
     memset(info, 0, sizeof(*info));
     IORegistryEntryGetRegistryEntryID(service, &info->regId);
@@ -234,11 +242,13 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     readUint32Property(service, CFSTR(kIOHIDProductIDKey), &info->productId);
     readStringProperty(service, CFSTR(kIOHIDTransportKey), true, info->transport, sizeof(info->transport));
     readStringProperty(service, CFSTR(kIOHIDProductKey), false, info->product, sizeof(info->product));
+    readStringProperty(service, CFSTR(kIOHIDSerialNumberKey), false, info->serial, sizeof(info->serial));
     hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
     *isExternal = piano_osk_is_external_keyboard(builtIn,
                                                  info->transport,
+                                                 !info->transport[0] && underUserResources(service),
                                                  info->primaryUsagePage,
                                                  info->primaryUsage);
     if (!*isExternal) return;
@@ -281,103 +291,130 @@ static void refreshCoverAttached(void) {
     }
 }
 
-static bool isSessionLockedOrLoginWindow(void) {
-    // LoginWindow session LaunchAgents run as root (uid 0); Aqua user agents run as uid >= 501.
-    if (getuid() == 0) return true;
-    CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
-    if (!sess) return false;
-    bool locked = false;
-    CFTypeRef vLocked = CFDictionaryGetValue(sess, CFSTR("CGSSessionScreenIsLocked"));
-    if (vLocked && CFGetTypeID(vLocked) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)vLocked)) {
-        locked = true;
-    }
-    CFTypeRef vLoginDone = CFDictionaryGetValue(sess, CFSTR("kCGSessionLoginDoneKey"));
-    if (vLoginDone && CFGetTypeID(vLoginDone) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)vLoginDone)) {
-        locked = true;
-    }
-    CFRelease(sess);
-    return locked;
+static PianoOskSession gTouch;
+static int gModeToken, gSeenToken;
+static void reconcile(const char *trigger);
+
+static bool isTouchKeyboard(const ExternalKeyboard *info) {
+    char user[16];
+    snprintf(user, sizeof(user), "%u", getuid());
+    return strcmp(info->product, TOUCH_KEYBOARD_PRODUCT) == 0 && strcmp(info->serial, user) == 0;
 }
 
-static bool isEldenUnlockActive(void) {
-    return access("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/Contents/MacOS/EldenUnlockPlugin", R_OK | X_OK) == 0 &&
-           access("/Library/Application Support/org.elden.EldenUnlock/authdb-enabled", R_OK) == 0;
+static void setMode(enum PianoOskMode mode) {
+    if (gTouch.mode && (gTouch.mode & PIANO_OSK_MODE_BITS) == mode) return;
+    // Reserve bit 2 for the hidden reply. A late reply cannot acknowledge a new request.
+    gTouch.mode = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) & ~UINT64_C(7)) | mode;
+    char name[64];
+    snprintf(name, sizeof(name), PIANO_OSK_MODE_FORMAT, getuid());
+    notify_set_state(gModeToken, gTouch.mode);
+    notify_post(name);
+    gTouch.waiting = gRunning && mode != PIANO_OSK_MANUAL;
+    if (!gTouch.waiting) return;
+    const uint64_t generation = gTouch.mode;
+    // Upstream allows five seconds for launchd, HID publication and window ordering.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (generation != gTouch.mode) return;
+        gTouch.waiting = false;
+        reconcile("touch-timeout");
+    });
+}
+
+static void publishState(void) {
+    if (gPolicy.protectedSession || !gRunning) return;
+    @autoreleasepool {
+        BOOL blocked = !gUa.switchControlEnabled || gUa.switchControlEnabled();
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:OSK_STATE object:nil
+            userInfo:@{@"shown": @((gTouch.device && gTouch.mode && gTouch.seen == gTouch.mode) ||
+                                    (gUa.ready && gUa.isEnabled() && gUa.isRunning())), @"auto": @(gPolicy.automatic),
+                       @"blocked": @(blocked)} deliverImmediately:YES];
+    }
 }
 
 static void reconcile(const char *trigger) {
-    if (!gUa.ready) return;
-    const bool enabled = gUa.isEnabled() != false;
-    const bool running = gUa.isRunning() != false;
+    const bool enabled = gUa.ready && gUa.isEnabled();
+    const bool running = gUa.ready && gUa.isRunning();
     const bool switchControlKnown = gUa.switchControlEnabled != NULL;
     const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
+    const bool lockOnly = gPolicy.restoreHidden;
+    const bool blocked = switchControl || (!switchControlKnown && running && !enabled);
+    const bool hidden = gTouch.device && gTouch.mode && gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN);
+    const enum PianoOskMode mode = piano_osk_mode(&gPolicy, gCoverAttached, gExternalCount, blocked,
+        hidden && (gTouch.mode & PIANO_OSK_MODE_BITS) == PIANO_OSK_PINNED);
+    setMode(mode);
+    const bool ready = gTouch.device && (gTouch.seen == gTouch.mode || gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN));
+    const bool owned = gPolicy.pinned && gPolicy.protectedSession && !blocked;
+    PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount,
+        enabled || owned, running || owned, switchControl, switchControlKnown);
+    d.action = gUa.ready ? piano_osk_fallback(mode, d.action, ready, gTouch.waiting, enabled, running,
+                                             switchControl, switchControlKnown) : PIANO_OSK_NONE;
 
-    // When EldenUnlock owns LoginWindow / Lock Screen, keep Apple's black Assistive Control keyboard OFF
-    // on lock screen too so it never covers EldenUnlock or hits the 90/270 AXESidecarTouchEvent bug.
-    const bool eldenUnlockOn = gScreenLocked && isEldenUnlockActive();
-
-    // When EldenKeyboard is installed and the desktop is unlocked, yield desktop typing to EldenKeyboard
-    // (keep Apple's Assistive Control off). On Lock Screen / LoginWindow, fall through to Assistive Control
-    // unless EldenUnlock is active.
-    if ((gEldenInstalled && !gScreenLocked) || eldenUnlockOn) {
-        gPolicy.initialized = false;
-        const char *reason = eldenUnlockOn ? "elden-unlock-lockscreen" : "elden-desktop";
-        if ((enabled || running) && (!switchControlKnown || !switchControl)) {
-            if (!switchControlKnown && !enabled && running) {
-                note("trigger=%s cover=%d ext=%u -> NONE (%s/switch-control-unknown) enabled=%d running=%d",
-                     trigger, gCoverAttached ? 1 : 0, gExternalCount, reason, enabled ? 1 : 0, running ? 1 : 0);
-                return;
-            }
-            gUa.setEnabled(false, false, true, false);
-            const bool after = gUa.isEnabled() != false;
-            const bool afterRun = gUa.isRunning() != false;
-            note("trigger=%s cover=%d ext=%u -> HIDE (%s) enabled=%d->%d running=%d->%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, reason, enabled ? 1 : 0, after ? 1 : 0,
-                 running ? 1 : 0, afterRun ? 1 : 0);
-        } else if (strcmp(trigger, "startup") == 0 || strcmp(trigger, "screen-unlocked") == 0 ||
-                   strcmp(trigger, "screen-locked") == 0) {
-            note("trigger=%s cover=%d ext=%u -> NONE (%s) enabled=%d running=%d",
-                 trigger, gCoverAttached ? 1 : 0, gExternalCount, reason, enabled ? 1 : 0, running ? 1 : 0);
-        }
-        return;
+    // Record ownership before launching so an Aqua agent restart can undo only our show.
+    if (!gLoginWindow && lockOnly != gPolicy.restoreHidden) {
+        CFPreferencesSetAppValue(CFSTR("LockOnly"), gPolicy.restoreHidden ? kCFBooleanTrue : NULL, CFSTR(APP_ID));
+        CFPreferencesAppSynchronize(CFSTR(APP_ID));
     }
-
-    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
-
     if (d.action == PIANO_OSK_SHOW) {
-        gUa.setEnabled(true, false, true, false);
+        gUa.setEnabled(true, false, true, true);
         const bool after = gUa.isEnabled() != false;
-        note("trigger=%s locked=%d cover=%d ext=%u -> SHOW (%s) enabled=%d->%d",
-             trigger, gScreenLocked ? 1 : 0, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
+        note("trigger=%s cover=%d ext=%u -> SHOW (%s) enabled=%d->%d",
+             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              enabled ? 1 : 0, after ? 1 : 0);
     } else if (d.action == PIANO_OSK_HIDE) {
-        gUa.setEnabled(false, false, true, false);
+        gUa.setEnabled(false, false, true, true);
         const bool after = gUa.isEnabled() != false;
-        note("trigger=%s locked=%d cover=%d ext=%u -> HIDE (%s) enabled=%d->%d",
-             trigger, gScreenLocked ? 1 : 0, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
+        note("trigger=%s cover=%d ext=%u -> HIDE (%s) enabled=%d->%d",
+             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              enabled ? 1 : 0, after ? 1 : 0);
     } else if (strcmp(trigger, "startup") == 0 ||
-               strcmp(trigger, "screen-locked") == 0 ||
                strcmp(d.reason, "switch-control-active") == 0 ||
                strcmp(d.reason, "switch-control-unknown") == 0) {
-        note("trigger=%s locked=%d cover=%d ext=%u -> NONE (%s) switch=%d enabled=%d",
-             trigger, gScreenLocked ? 1 : 0, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
+        note("trigger=%s cover=%d ext=%u -> NONE (%s) switch=%d enabled=%d",
+             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              switchControl ? 1 : 0, enabled ? 1 : 0);
     }
+    publishState();
 }
 
-static void screenLockedCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name,
-                                 const void *object, CFDictionaryRef userInfo) {
-    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
-    gScreenLocked = true;
-    if (gRunning) reconcile("screen-locked");
+// Check the session snapshot at startup and before accepting menu or unlock notifications.
+static bool screenLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return !session || [session[@"CGSSessionScreenIsLocked"] boolValue];
 }
 
-static void screenUnlockedCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name,
-                                   const void *object, CFDictionaryRef userInfo) {
-    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
-    gScreenLocked = false;
-    if (gRunning) reconcile("screen-unlocked");
+@interface KeyboardEvents : NSObject
+@end
+
+@implementation KeyboardEvents
++ (void)receive:(NSNotification *)note {
+    if ([note.name isEqual:OSK_REQUEST]) {
+        NSString *command = note.object;
+        const bool show = [command isEqual:OSK_SHOW], hide = [command isEqual:OSK_HIDE];
+        const bool automatic = [command isEqual:OSK_AUTO], manual = [command isEqual:OSK_MANUAL];
+        const enum PianoOskCommand kind = [command isEqual:OSK_QUERY] ? PIANO_OSK_QUERY :
+            (show || hide || automatic || manual) ? PIANO_OSK_CHANGE : PIANO_OSK_UNKNOWN;
+        const enum PianoOskRequestResult result = piano_osk_request(&gPolicy, screenLocked(), kind);
+        if (result == PIANO_OSK_IGNORE) return;
+        if (result == PIANO_OSK_PUBLISH) {
+            publishState();
+            return;
+        }
+        if (show) gPolicy.request = PIANO_OSK_SHOW;
+        else if (hide) gPolicy.request = PIANO_OSK_HIDE;
+        else if (automatic || manual) {
+            gPolicy.automatic = automatic;
+            gPolicy.dismissed = false;
+            CFPreferencesSetAppValue(CFSTR("AutoShow"), gPolicy.automatic ? kCFBooleanTrue : kCFBooleanFalse,
+                                     CFSTR(APP_ID));
+            CFPreferencesAppSynchronize(CFSTR(APP_ID));
+            if (!gPolicy.automatic) gPolicy.request = PIANO_OSK_HIDE;
+        }
+    } else {
+        gPolicy.protectedSession = [note.name isEqual:@"com.apple.screenIsLocked"] || screenLocked();
+    }
+    reconcile("session-event");
 }
+@end
 
 static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
     (void)ctx;
@@ -448,7 +485,9 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
         bool isExternal = false;
         inspectHidDevice(s, &info, NULL, &isExternal);
         IOObjectRelease(s);
-        if (isExternal && addExternalKeyboard(&info)) {
+        if (isTouchKeyboard(&info)) {
+            changed |= piano_osk_bind(&gTouch, info.regId);
+        } else if (isExternal && addExternalKeyboard(&info)) {
             note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
                  (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
                  info.primaryUsagePage, info.primaryUsage,
@@ -466,7 +505,9 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         IORegistryEntryGetRegistryEntryID(s, &regId);
         IOObjectRelease(s);
         ExternalKeyboard removed;
-        if (removeExternalKeyboard(regId, &removed)) {
+        if (piano_osk_unbind(&gTouch, regId)) {
+            changed = true;
+        } else if (removeExternalKeyboard(regId, &removed)) {
             note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x (total=%u)",
                  (unsigned long long)removed.regId, removed.ioClass, removed.vendorId, removed.productId, gExternalCount);
             changed = true;
@@ -518,7 +559,8 @@ static void scanSnapshot(bool verboseProbe) {
             bool hasUsage = false, isExternal = false;
             inspectHidDevice(s, &info, verboseProbe ? &hasUsage : NULL, &isExternal);
             IOObjectRelease(s);
-            if (isExternal) addExternalKeyboard(&info);
+            if (isTouchKeyboard(&info)) gTouch.device = info.regId;
+            else if (isExternal) addExternalKeyboard(&info);
             if (verboseProbe && hasUsage) {
                 printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
                        (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
@@ -531,13 +573,18 @@ static void scanSnapshot(bool verboseProbe) {
     }
 
     if (verboseProbe) {
-        PianoOskPolicy preview;
-        piano_osk_init(&preview);
+        PianoOskPolicy preview = gPolicy;
         const bool enabled = gUa.ready ? (gUa.isEnabled() != false) : false;
         const bool running = gUa.ready && gUa.isRunning();
         const bool switchControlKnown = gUa.ready && gUa.switchControlEnabled != NULL;
         const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
-        const PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
+        const enum PianoOskMode mode = piano_osk_mode(&preview, gCoverAttached, gExternalCount,
+            switchControl || (!switchControlKnown && running && !enabled), false);
+        PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
+        const bool ready = gTouch.device && gTouch.mode && (gTouch.mode & PIANO_OSK_MODE_BITS) == mode &&
+            (gTouch.seen == gTouch.mode || gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN));
+        d.action = piano_osk_fallback(mode, d.action, ready, false, enabled, running, switchControl, switchControlKnown);
+        printf("  touch: device=%d mode=%u ready=%d (system decision after timeout)\n", !!gTouch.device, mode, ready);
         const char *act = d.action == PIANO_OSK_SHOW ? "show" : d.action == PIANO_OSK_HIDE ? "hide" : "none";
         printf("  external-keyboards: %u\n", gExternalCount);
         printf("  decision: %s (reason=%s has-keyboard=%d)\n",
@@ -561,24 +608,41 @@ int main(int argc, char **argv) {
         gLog = os_log_create(APP_ID, "daemon");
         loadUaBackend();
 
-        if (doProbe) {
-            scanSnapshot(true);
-            return gUa.ready ? 0 : 1;
-        }
-
-        if (!gUa.ready) {
-            note("%s; exiting cleanly", gUa.error);
-            return doOnce ? 1 : 0;
-        }
-
-        gEldenInstalled =
-            (access("/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard", X_OK) == 0 ||
-             access("/Applications/PianoEldenKeyboard.app/Contents/MacOS/PianoEldenKeyboard", X_OK) == 0);
-        gScreenLocked = isSessionLockedOrLoginWindow();
-
         piano_osk_init(&gPolicy);
-        if (doOnce) {
-            scanSnapshot(false);
+        gLoginWindow = piano_osk_login_window(geteuid());
+        if (!gLoginWindow) {
+            if (!doProbe && !doOnce) {
+                for (NSString *name in @[OSK_REQUEST, @"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked"])
+                    [NSDistributedNotificationCenter.defaultCenter addObserver:KeyboardEvents.class
+                        selector:@selector(receive:) name:name object:nil
+                        suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+            }
+            piano_osk_resume(&gPolicy, screenLocked(),
+                CFPreferencesGetAppBooleanValue(CFSTR("AutoShow"), CFSTR(APP_ID), NULL),
+                CFPreferencesGetAppBooleanValue(CFSTR("LockOnly"), CFSTR(APP_ID), NULL));
+        } else gPolicy.protectedSession = true;
+
+        if (!gUa.ready) note("%s; no system keyboard fallback", gUa.error);
+        char name[64];
+        snprintf(name, sizeof(name), PIANO_OSK_MODE_FORMAT, getuid());
+        notify_register_check(name, &gModeToken);
+        snprintf(name, sizeof(name), PIANO_OSK_SEEN_FORMAT, getuid());
+        notify_register_dispatch(name, &gSeenToken, dispatch_get_main_queue(), ^(int token) {
+            notify_get_state(token, &gTouch.seen);
+            if (gRunning) reconcile("touch-state");
+        });
+        notify_get_state(gSeenToken, &gTouch.seen);
+        uint64_t previous = 0;
+        notify_get_state(gModeToken, &previous);
+        gPolicy.pinned = !gLoginWindow && !gPolicy.restoreHidden && previous == gTouch.seen &&
+            ((previous & PIANO_OSK_MODE_BITS) == PIANO_OSK_PINNED ||
+             (gPolicy.protectedSession && !gPolicy.automatic &&
+              (previous & PIANO_OSK_MODE_BITS) == PIANO_OSK_ALWAYS));
+
+        if (doProbe || doOnce) {
+            gTouch.mode = previous;
+            scanSnapshot(doProbe);
+            if (doProbe) return gUa.ready ? 0 : 1;
             reconcile("startup");
             return 0;
         }
@@ -610,26 +674,11 @@ int main(int argc, char **argv) {
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, uaChangedCallback, UA_CHANGED,
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, screenLockedCallback,
-                                        CFSTR("com.apple.screenIsLocked"), NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, screenUnlockedCallback,
-                                        CFSTR("com.apple.screenIsUnlocked"), NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
 
         gRunning = true;
-        note("started (session=%s elden=%d locked=%d cover=%d ext=%u)",
-             sessionName(), gEldenInstalled ? 1 : 0, gScreenLocked ? 1 : 0,
-             gCoverAttached ? 1 : 0, gExternalCount);
+        note("started (session=%s cover=%d ext=%u)",
+             sessionName(), gCoverAttached ? 1 : 0, gExternalCount);
         reconcile("startup");
-        if (gEldenInstalled && gScreenLocked && getuid() != 0) {
-            // During auto-login transition kCGSessionLoginDoneKey may briefly read false at t=0; re-check once settled.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                gScreenLocked = isSessionLockedOrLoginWindow();
-                reconcile("startup-settle");
-            });
-        }
         // The distributed center delivers on the main run loop, which also drains the main queue.
         CFRunLoopRun();
     }

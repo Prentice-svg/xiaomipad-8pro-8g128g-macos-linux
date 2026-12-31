@@ -44,7 +44,7 @@ constexpr uint32_t kMdssHwVersion = 0x00, kMdssIntrStatus = 0x10;   // msm msm_m
 
 // ---------------------------------------------------------------------------------------------------------------- DPU top
 // (msm dpu_hwio.h, the 7xxx interrupt set of dpu_hw_interrupts.c)
-constexpr uint32_t kTopIntfSel = 0x004, kTopIntr2En = 0x008, kTopIntr2Status = 0x00c, kTopIntrEn = 0x010, kTopIntrStatus = 0x014, kTopIntrClear = 0x018, kTopIntr2Clear = 0x02c,
+constexpr uint32_t kTopIntfSel = 0x004, kTopIntr2En = 0x008, kTopIntr2Status = 0x00c, kTopIntrEn = 0x010, kTopIntrStatus = 0x014,
                    kTopSplitEn = 0x2f4, kTopSplitUpper = 0x2f8, kTopSplitLower = 0x3f0, kTopDanger = 0x360, kTopSafe = 0x364,
                    kTopVsyncSel = 0x414, kTopDceSel = 0x450, kTopDpPhyIntfSel = 0x460;
 // TOP0 INTR bits (msm catalog): INTF0 underrun 24 / vsync 25, INTF1 26/27, INTF2 28/29, INTF3 30/31; PINGPONG0..3 done 8..11.
@@ -74,6 +74,10 @@ constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x1
                    kSafeLut = 0x64, kQosCtrl = 0x6c, kAddrSwStatus = 0x70, kCreqLut0 = 0x74, kCreqLut1 = 0x78,
                    kCdpCntl = 0x134, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
                    kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
+// UCSC v1.1, on every pipe, one block a rect (Qualcomm's sun-sde-common.dtsi qcom,sde-ucsc-*): the control word, then ten words of the
+// matrix's coefficients (DpuUcsc.h).
+constexpr uint32_t kUcsc[2] = {0x700, 0x1700};
+constexpr unsigned kUcscWords = 11;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.
 
@@ -124,7 +128,8 @@ inline int32_t pccSignedQ15(uint32_t raw)
 }
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
-constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000}, kMerge3dMux = 0x0, kMerge3dMode = 0x4;   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
+constexpr uint32_t kMerge3dMux = 0, kMerge3dMode = 4;
+constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
 // DSC 1.2 cores dce_0..3 at 0x80000 + 0x1000 n, two encoders each (msm dpu_hw_dsc_1_2.c): common MAIN_CNF +0 (bit 0 split panel,
 // bit 1 multiplex, 8:7 active slices per encoder); encoder n at +0x100 / +0x200: DF_CTRL +0 (bit 9 video), MAIN_CONF +0x30 (bpc 3:0,
 // bpp<<4 at 19:10, block prediction bit 20, minor version 31:28), PICTURE_SIZE +0x34 (h<<16|w), SLICE_SIZE +0x38 (h<<16|w);
@@ -146,9 +151,8 @@ constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, 
                    kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
                    kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064, kIntfActDataHctl = 0x068,
                    kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
-                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270,
-                   kIntfAvrMode = 0x274, kIntfAvrVtotal = 0x27c, kIntfIntrEn = 0x1c0,
-                   kIntfIntrStatus = 0x1c4, kIntfProgDrStart = 0x420;
+                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
+                   kIntfIntrStatus = 0x1c4;
 // INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression.
 
 // -------------------------------------------------------------------------------------------------------------- DSI 6G ctrl
@@ -157,7 +161,6 @@ constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, 
 // (htotal - 1); with a bonded pair each controller has half the horizontal timing, with DSC the active part compressed while the porches stay
 // (msm dsi_timing_setup): so front porch = TOTAL.h + 1 - ACTIVE_H.end, and vfp = TOTAL.v + 1 - ACTIVE_V.end.
 constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008, kDsiFifoStatus = 0x00c, kDsiVidCfg0 = 0x010,
-                   kDsiVidAvr = 1u << 29,
                    kDsiVidCfg1 = 0x020, kDsiActiveH = 0x024, kDsiActiveV = 0x028, kDsiTotal = 0x02c, kDsiActiveHsync = 0x030,
                    kDsiVsyncHpos = 0x034, kDsiVsyncVpos = 0x038, kDsiLaneStatus = 0x0a8, kDsiLaneCtrl = 0x0ac,
                    kDsiErrIntMask0 = 0x10c, kDsiIntrCtrl = 0x110, kDsiClkCtrl = 0x11c, kDsiClkStatus = 0x120,
@@ -165,8 +168,7 @@ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008,
 // The video timing shadow of SM8750 (SunUEFI's working seamless-VFP patch, after the downstream timing double-buffer: DB_MODE = 1,
 // TOTAL, TIMING_FLUSH = 1, DB_MODE = 0 on both controllers): Linux-relative 0x1e4 (flush) / 0x1e8 (DB mode), i.e. base + 0x1e8 /
 // base + 0x1ec. The survey reads base + 0x1e4..0x1ec as raw words so a boot settles the exact place.
-constexpr uint32_t kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
-constexpr uint32_t kDsiTimingWords[3] = {kDsiTimingFlush, kDsiTimingDb, 0x1ec};
+constexpr uint32_t kDsiTimingWords[3] = {0x1e4, 0x1e8, 0x1ec};
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes
 constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }

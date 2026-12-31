@@ -11,18 +11,6 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetIconTextGapX = 3.0;
 
-static StatusPowerDisplay barPowerDisplay(PowerDisplayModel d, PianoPowerSample power) {
-    // When plugged into a low-wattage USB port and net discharging (⊖), display the actual
-    // net battery discharge watts instead of the USB input watts so the ⊖ icon and value match.
-    if (d.battery == BatteryDraining && power.telemetry.batteryKnown && power.telemetry.batteryMw < 0) {
-        StatusPowerDisplay out = d.measured;
-        out.source = StatusPowerLoad;
-        out.watts = -(double)power.telemetry.batteryMw / 1000.0;
-        return out;
-    }
-    return d.measured;
-}
-
 static NSString *formatBarPowerString(StatusPowerDisplay d) {
     if (d.source == StatusPowerUnknown) return @"--";
     if (d.source == StatusPowerNet) {
@@ -101,7 +89,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
             : d.battery == BatteryDraining ? NSLocalizedString(@"power.draining", nil)
             : d.battery == BatteryBypass ? NSLocalizedString(@"panel.power.bypass", nil)
             : power.online ? NSLocalizedString(@"panel.power.external", nil) : NSLocalizedString(@"panel.power.battery", nil);
-        [values addObject:[NSString stringWithFormat:@"%@ %@", kind, formatBarPowerString(barPowerDisplay(d, power))]];
+        [values addObject:[NSString stringWithFormat:@"%@ %@", kind, formatBarPowerString(d.measured)]];
     }
     return [values componentsJoinedByString:@", "];
 }
@@ -123,7 +111,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
     PowerDisplayModel d = status_resolve(&power);
-    NSString *pwrVal = showPwr ? formatBarPowerString(barPowerDisplay(d, power)) : @"";
+    NSString *pwrVal = showPwr ? formatBarPowerString(d.measured) : @"";
 
     return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%d:%d:%d:%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
@@ -238,8 +226,7 @@ static CGImageRef _Nullable createOffscreenBarImage(
         ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(mem.usedPercent))]
         : @"--";
     PowerDisplayModel d = status_resolve(&power);
-    StatusPowerDisplay barPwr = barPowerDisplay(d, power);
-    NSString *pwrStr = formatBarPowerString(barPwr);
+    NSString *pwrStr = formatBarPowerString(d.measured);
     NSImage *pwrIcon = d.glyph == GlyphFast ? _boltFillIcon : d.glyph == GlyphExternal ? _boltIcon :
         d.glyph == GlyphBattery ? _batteryIcon : _fallbackGaugeIcon;
 

@@ -727,7 +727,7 @@ struct Model {
       const uint8_t *r = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
       if (r) rates.assign(r, r + peerAssocRates);
       if (confirmAssoc) {
-        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0});
+        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0, 0});
         macInto(conf, 1, bssid());
         event(4, kWmiEvtPeerAssocConf, conf);
       }
@@ -930,6 +930,9 @@ static void testScanAfterRejoin()
 {
   BeaconSignal signal;
   CHECK(!signal.update(-74, true) && signal.read() == -74);
+  CHECK(!idleScanDue(false, 120000, 240000));  // associated, even two periods later
+  CHECK(idleScanDue(true, 120000, 120000));
+  CHECK(!idleScanDue(true, 120000, 119999) && !idleScanDue(true, 0, 120000));
   CHECK(signal.update(-75, true) && !signal.update(-76, true));
   for (int bad : {0, -1, -128, 2, -129}) CHECK(!signal.update(bad, true) && signal.read() == -76);
   CHECK(!signal.update(-79, true));
@@ -1015,6 +1018,82 @@ static void testJoinWpa2()
                                   kStaVdevStart, kStaAuth, kStaAssoc, kStaPeerAssoc, kStaVdevUp, kStaAssociated,
                                   kStaTeardown, kStaDone};
   CHECK(m.steps == steps);
+}
+
+static void testPeerAssocConfirmation()
+{
+  const auto start = [](Model &m) {
+    m.networks();
+    m.confirmAssoc = false;
+    StaOptions o = fastOptions();
+    o.flags &= ~kStaFlagNextAp;
+    m.begin(o);
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.step == kStaPeerAssoc && !m.sta.outLength && !m.sta.peerAssocConf);
+  };
+  const auto confirm = [](Model &m, uint32_t vdev, const uint8_t *mac, uint32_t status) {
+    auto ev = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0, status});
+    Model::macInto(ev, 1, mac);
+    return staOnEvent(m.sta, kWmiEvtPeerAssocConf, ev.data(), uint32_t(ev.size()), m.now);
+  };
+
+  {   // Firmware explicitly reports that the peer does not exist.
+    Model m;
+    start(m);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    CHECK(!m.sta.peerAssocConf);
+    CHECK(m.run() == kStaStopped && m.sta.error != kStaErrNone);
+    CHECK(std::strcmp(staErrorName(m.sta.error), "the firmware refused the peer's association") == 0);
+    CHECK(m.upAid == 0 && m.peerDeleted && m.stopped && staAppleAssociateResult(m.sta) == 2u);
+  }
+  {   // The existing next-candidate policy still applies to a firmware refusal.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && m.sta.candAt == 0 && !m.sta.outLength);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
+    m.confirmAssoc = true;
+    CHECK(m.run() == kStaDone && m.sta.candAt == 1 && m.sta.error == kStaErrNone);
+    CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 &&
+          std::strcmp(staErrorName(m.sta.candResult[0]), "the firmware refused the peer's association") == 0);
+  }
+  {   // A different peer's event, a different VDEV, or a truncated event is not this confirmation.
+    Model m;
+    start(m);
+    const uint32_t vdev = m.sta.options.vdevId;
+    CHECK(!confirm(m, vdev + 1, m.bssid(), 1));
+    (void)confirm(m, vdev, kOther, 1);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    (void)confirm(m, vdev, kOther, 0);
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0});
+    Model::macInto(shortEvent, 1, m.bssid());
+    CHECK(!staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
+    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
+    // No usable confirmation retains the existing timeout behaviour.
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 0));
+  }
+  {   // Success cannot be latched before the association command is sent.
+    Model m;
+    m.networks();
+    m.confirmAssoc = false;
+    m.notSendTurns = 2;
+    m.begin(fastOptions());
+    const uint64_t end = m.now + 10000;
+    while (!(m.sta.step == kStaPeerAssoc && m.sta.outLength && m.sta.peerAssocSent) &&
+           !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.sta.step == kStaPeerAssoc && m.sta.outLength && !m.peerAssocAid);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0));
+    CHECK(!m.sta.peerAssocConf);
+    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
+    CHECK(m.peerAssocAid && !m.sta.outLength && !m.sta.peerAssocConf);
+    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0) && m.sta.peerAssocConf);
+    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 1));
+  }
 }
 
 static void testJoinOpen()
@@ -1480,6 +1559,28 @@ static void testNameScan()
     beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n) == kNameScanOver && m.nameScans == 1 && n.ran == 1);
     CHECK(!m.scanLog[0].passive && m.scanLog[0].ssid == name && m.scanLog[0].channels == 13);
+
+    // A terminal event ends the band, but only a successful scan can satisfy the live ask.
+    auto checkEnd = [&](uint32_t type, uint32_t reason, uint32_t ran, uint32_t refused) {
+      beginFor(n, {name});
+      WmiScanRequest req;
+      CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend);
+      nameScanSent(n, req, m.now);
+      WmiScanEvent ev;
+      ev.scanId = req.scanId;
+      ev.type = type;
+      ev.reason = reason;
+      CHECK(nameScanEvent(n, ev) && n.done);
+      CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanOver);
+      CHECK(n.ran == ran && n.late == 0 && n.refused == refused);
+      LiveAsks asks;
+      CHECK(liveAskScanEnded(asks, 1, n.ran != 0) == 1 && asks.result == (ran ? 0 : kLiveNoScanError));
+    };
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonCancelled, 0, 0);
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonTimedOut, 0, 0);
+    checkEnd(kWmiScanEvCompleted | kWmiScanEvStartFailed, kWmiScanReasonInternalFailure, 0, 1);
+    checkEnd(kWmiScanEvCompleted | kWmiScanEvDequeued, kWmiScanReasonCompleted, 0, 0);
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonCompleted, 1, 0);
   }
   {   // a firmware that never ends them: each scan runs out of its time, the next band follows, nothing ran
     Model m;
@@ -1530,7 +1631,7 @@ static void testLiveScans()
       uint8_t names[kScanNamesMax][kSsidMax] = {}, lengths[kScanNamesMax] = {};
       uint32_t count = 0, serial = 0;
       const LiveStep step = liveAskTake(asks, mayScan, bgSent, nameScan, names, lengths, count, serial);
-      if (step == kLiveArmBg) {   // bgScanTurn sends the armed scan
+      if (step == kLiveArmBg) {   // an explicit request bypasses the idle timer
         bgSent = true;
         ++bgScans;
       }
@@ -1572,6 +1673,7 @@ static void testLiveScans()
   {   // a live scan for every network (type 1, no name) is a scan on the air; its SCAN_DONE only once that scan ended
     Radio r;
     Front f;
+    CHECK(!idleScanDue(false, 120000, 120000) && r.turn() == kLiveIdle && !r.bgScans);
     f.ask(r, 1);
     f.tick(r);
     CHECK(f.posted == 0 && r.turn() == kLiveArmBg && r.bgScans == 1);
@@ -1678,6 +1780,7 @@ int main()
   testScanAfterRejoin();
   testJoinWpa2();
   testJoinOpen();
+  testPeerAssocConfirmation();
   testFailures();
   testNameScan();
   testLiveScans();

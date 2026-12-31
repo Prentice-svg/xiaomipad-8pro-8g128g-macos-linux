@@ -8,38 +8,46 @@
 
 static void testDeviceClassification() {
     // Non-keyboard HID devices and boundary usages are ignored.
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 2u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 0u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 0u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 0u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 1u, 7u)); // Keypad
-    assert(!piano_osk_is_external_keyboard(false, "USB", 2u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "USB", 6u, 1u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 0u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 0u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 0u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 1u, 7u)); // Keypad
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 2u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 6u, 1u));
 
     // PianoKeyboard reports its I2C cover and trackpad as Built-In. Attachment is observed separately.
-    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "I2C", 1u, 2u));
-    assert(!piano_osk_is_external_keyboard(true, "USB", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "SPI", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(true, "Bluetooth", 1u, 6u));
-    assert(!piano_osk_is_external_keyboard(false, "Virtual", 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "I2C", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "I2C", false, 1u, 2u));
+    assert(!piano_osk_is_external_keyboard(true, "USB", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "SPI", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "Bluetooth", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, "Virtual", false, 1u, 6u));
+
+    // Only a software provider chain plus missing transport identifies the DriverKit case.
+    assert(!piano_osk_is_external_keyboard(false, "", true, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(false, nullptr, true, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "", false, 1u, 6u));
+    assert(!piano_osk_is_external_keyboard(true, "", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "USB", true, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth", true, 1u, 6u));
 
     // Composite devices can offer shortcuts without being physical keyboards.
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 13u, 2u)); // Pen
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 2u));  // Mouse
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 1u));  // Pointer
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 5u));             // Gamepad
-    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 12u, 1u)); // Consumer control
-    assert(!piano_osk_is_external_keyboard(false, "USB", 13u, 2u));                  // Digitizer
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 13u, 2u)); // Pen
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 2u));  // Mouse
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 1u));  // Pointer
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth", false, 1u, 5u));             // Gamepad
+    assert(!piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 12u, 1u)); // Consumer control
+    assert(!piano_osk_is_external_keyboard(false, "USB", false, 13u, 2u));                  // Digitizer
 
     // A physical keyboard with primary usage (1, 6) counts regardless of vendor.
-    assert(piano_osk_is_external_keyboard(false, "USB", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "BluetoothLowEnergy", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Bluetooth", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "Serial", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, "I2C", 1u, 6u));
-    assert(piano_osk_is_external_keyboard(false, nullptr, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "USB", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth Low Energy", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "BluetoothLowEnergy", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Bluetooth", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "Serial", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, "I2C", false, 1u, 6u));
+    assert(piano_osk_is_external_keyboard(false, nullptr, false, 1u, 6u));
 }
 
 static void testLetters() {
@@ -73,6 +81,7 @@ static void testStartupAndCoverTransitions() {
     // Boot with cover attached and seeded OSK enabled -> hides OSK immediately.
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
     PianoOskDecision d = piano_osk_evaluate(&p, true, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-keyboard-present") == 0);
@@ -102,12 +111,14 @@ static void testStartupAndCoverTransitions() {
 
     // Boot with no cover and OSK off -> shows OSK on startup.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-no-keyboard") == 0);
 
     // Boot with no cover and OSK already on -> leaves it alone.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-already-shown") == 0);
@@ -116,6 +127,7 @@ static void testStartupAndCoverTransitions() {
 static void testExternalKeyboardInteraction() {
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
 
     // Start detached with no external keyboard -> OSK shown.
     PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
@@ -148,6 +160,7 @@ static void testSwitchControl() {
     // Switch Control must never be clobbered on startup, attach, or detach.
     PianoOskPolicy p;
     piano_osk_init(&p);
+    p.automatic = true;
     PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, true, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
     d = piano_osk_evaluate(&p, true, 0, true, true, true, true);
@@ -160,18 +173,20 @@ static void testSwitchControl() {
     // If UASwitchControlIsEnabled is unavailable while Assistive Control runs with the OSK
     // preference off (the Switch Control signature), never stop or clobber Assistive Control.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
     d = piano_osk_evaluate(&p, false, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
     d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
-    // When the OSK preference is explicitly on (stale or active), normal policy still runs.
+    // A stale preference can be restarted, but unknown Switch Control always prevents stopping.
     piano_osk_init(&p);
+    p.automatic = true;
     d = piano_osk_evaluate(&p, false, 0, true, false, false, false);
     assert(d.action == PIANO_OSK_SHOW && std::strcmp(d.reason, "startup-no-keyboard") == 0);
     d = piano_osk_evaluate(&p, true, 0, true, true, false, false);
-    assert(d.action == PIANO_OSK_HIDE && std::strcmp(d.reason, "keyboard-present") == 0);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
 }
 
 static void testProcessState() {
@@ -183,6 +198,8 @@ static void testProcessState() {
             for (bool control : {false, true}) {
                 for (int previous : {-1, 0, 1}) { // Startup, detached, attached.
                     PianoOskPolicy p{};
+                    p.automatic = true;
+                    p.coverAttached = previous == 1;
                     p.initialized = previous >= 0;
                     p.lastHasKeyboard = previous == 1;
                     const auto d = piano_osk_evaluate(&p, attached, 0, state & 2, state & 1, control, true);
@@ -196,7 +213,380 @@ static void testProcessState() {
     }
 }
 
+static void testMenuAndLock() {
+    PianoOskPolicy p{};
+    auto step = [&](bool cover, bool visible, PianoOskAction request = PIANO_OSK_NONE, unsigned external = 0) {
+        p.request = request;
+        auto d = piano_osk_evaluate(&p, cover, external, visible, visible, false, true);
+        assert(p.request == PIANO_OSK_NONE);
+        return d.action;
+    };
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(false, false, PIANO_OSK_SHOW) == PIANO_OSK_SHOW);
+    assert(step(false, true) == PIANO_OSK_NONE);
+    assert(step(true, true) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(false, false, PIANO_OSK_SHOW, 1) == PIANO_OSK_SHOW);
+    assert(step(true, true, PIANO_OSK_NONE, 1) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+
+    p = {};
+    assert(step(false, true) == PIANO_OSK_HIDE); // Seeded on upgrade.
+    p.protectedSession = true;
+    assert(step(false, false, PIANO_OSK_HIDE) == PIANO_OSK_SHOW);
+    assert(step(false, true, PIANO_OSK_HIDE) == PIANO_OSK_NONE);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_HIDE);
+    assert(step(false, false, PIANO_OSK_SHOW) == PIANO_OSK_SHOW);
+    p.protectedSession = true;
+    assert(step(false, true) == PIANO_OSK_NONE);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_NONE); // Already visible before lock.
+
+    p = {};
+    p.protectedSession = true;
+    assert(step(false, false) == PIANO_OSK_SHOW); // LoginWindow.
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    p = {};
+    p.automatic = true;
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    assert(step(false, true, PIANO_OSK_HIDE) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    p.protectedSession = true;
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    p.protectedSession = false;
+    assert(step(false, true) == PIANO_OSK_HIDE);
+    assert(step(false, false) == PIANO_OSK_NONE);
+    assert(step(true, false) == PIANO_OSK_NONE);
+    assert(step(false, false) == PIANO_OSK_SHOW);
+    assert(step(false, false) == PIANO_OSK_SHOW);
+}
+
+static void testNeverStopSwitchControl() {
+    for (bool automatic : {false, true})
+        for (bool known : {false, true})
+            for (bool active : {false, true})
+                for (bool locked : {false, true})
+                    for (auto request : {PIANO_OSK_NONE, PIANO_OSK_SHOW, PIANO_OSK_HIDE})
+                        for (unsigned bits = 0; bits < 8; ++bits) {
+                            if (known && !active) continue;
+                            PianoOskPolicy p{};
+                            p.automatic = automatic;
+                            p.protectedSession = locked;
+                            p.request = request;
+                            auto d = piano_osk_evaluate(&p, bits & 4, 0, bits & 2, bits & 1, active, known);
+                            assert(d.action != PIANO_OSK_HIDE);
+                            if (active) assert(d.action == PIANO_OSK_NONE);
+                        }
+}
+
+static void testLockedRestart() {
+    for (bool manualShow : {false, true}) {
+        PianoOskPolicy p{};
+        p.protectedSession = true;
+        auto action = [&](bool visible) {
+            return piano_osk_evaluate(&p, false, 0, visible, visible, false, true).action;
+        };
+        assert(action(manualShow) == (manualShow ? PIANO_OSK_NONE : PIANO_OSK_SHOW));
+        const bool lockOnly = p.restoreHidden;
+        assert(lockOnly != manualShow);
+        piano_osk_init(&p);
+        piano_osk_resume(&p, true, false, lockOnly);
+        assert(action(true) == PIANO_OSK_NONE);
+        p.protectedSession = false;
+        assert(action(true) == (manualShow ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+        assert(!p.restoreHidden);
+        assert(action(true) == PIANO_OSK_NONE);
+    }
+}
+
+static void testDeferredCoverHide() {
+    for (bool automatic : {false, true})
+        for (bool known : {false, true})
+            for (bool removed : {false, true}) {
+                PianoOskPolicy p{};
+                p.automatic = automatic;
+                piano_osk_evaluate(&p, false, 0, false, false, false, true);
+                for (int i = 0; i < 2; ++i)
+                    assert(piano_osk_evaluate(&p, true, 0, true, true, known, known).action == PIANO_OSK_NONE);
+                auto safe = [&] { return piano_osk_evaluate(&p, !removed, 0, true, true, false, true).action; };
+                assert(safe() == (removed ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+                assert(safe() == PIANO_OSK_NONE);
+            }
+}
+
+static void testRise() {
+    PianoOskRise k = {};
+    // By the icon alone beside a real keyboard: neither the focus nor a finger does anything.
+    piano_osk_focused(&k, true);
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, true, true);
+    assert(!k.up);
+    k.up = true;
+    piano_osk_focused(&k, false);
+    assert(k.up);
+    // The cover comes off with the focus out of a text, and in one.
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);
+    piano_osk_set_mode(&k, PIANO_OSK_MANUAL);
+    piano_osk_focused(&k, true);
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);  // A touch in manual mode cannot arm a later focus.
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    // From field to field, by a mouse as well once it is up (#945), but a mouse alone does not raise it.
+    piano_osk_pressed(&k, true);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    piano_osk_focused(&k, false);
+    assert(!k.up);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    // Hidden, then in the same text (#958): a scroll, a selection, a tap elsewhere in it, a tap in an empty field.
+    k.up = false;
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, false, false);
+    piano_osk_looked(&k, true, true, false);
+    assert(!k.up);
+    piano_osk_looked(&k, false, true, false);
+    assert(k.up);
+    k.up = false;
+    piano_osk_pressed(&k, false);
+    piano_osk_looked(&k, false, false, true);
+    assert(k.up);
+    // A look that comes after the focus has gone.
+    piano_osk_focused(&k, false);
+    piano_osk_looked(&k, false, true, true);
+    assert(!k.up);
+    // Locked: up whatever the focus, until hidden; then a finger brings it back, a mouse does not.
+    piano_osk_set_mode(&k, PIANO_OSK_ALWAYS);
+    piano_osk_focused(&k, false);
+    assert(k.up);
+    k.up = false;
+    piano_osk_set_mode(&k, PIANO_OSK_ALWAYS);
+    piano_osk_pressed(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    assert(k.up);
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    assert(!k.up);
+}
+
+static void testNative() {
+    PianoOskPolicy p{};
+    auto mode = [&](bool cover, PianoOskAction request = PIANO_OSK_NONE, bool hidden = false) {
+        p.request = request;
+        auto result = piano_osk_mode(&p, cover, 0, false, hidden);
+        piano_osk_evaluate(&p, cover, 0, p.pinned, p.pinned, false, true);
+        return result;
+    };
+    assert(mode(false) == PIANO_OSK_MANUAL);
+    p.automatic = true;
+    assert(mode(false) == PIANO_OSK_AUTO);
+    assert(mode(false, PIANO_OSK_HIDE) == PIANO_OSK_MANUAL);
+    assert(mode(false) == PIANO_OSK_MANUAL);
+    assert(mode(true) == PIANO_OSK_MANUAL);
+    assert(mode(true, PIANO_OSK_SHOW) == PIANO_OSK_PINNED);
+    assert(mode(true) == PIANO_OSK_PINNED);
+    assert(mode(true, PIANO_OSK_NONE, true) == PIANO_OSK_MANUAL);
+    assert(mode(false) == PIANO_OSK_AUTO);
+    p.automatic = false;
+    assert(mode(false, PIANO_OSK_SHOW) == PIANO_OSK_PINNED);
+    p.protectedSession = true;
+    assert(mode(false) == PIANO_OSK_ALWAYS && !p.restoreHidden);
+    p.protectedSession = false;
+    assert(mode(false) == PIANO_OSK_PINNED);
+    assert(mode(true) == PIANO_OSK_MANUAL);
+    p.protectedSession = true;
+    assert(mode(false) == PIANO_OSK_ALWAYS && p.restoreHidden);
+    piano_osk_init(&p);
+    piano_osk_resume(&p, true, false, true);
+    assert(mode(false) == PIANO_OSK_ALWAYS);
+    p.protectedSession = false;
+    assert(mode(false) == PIANO_OSK_MANUAL && !p.restoreHidden);
+    for (auto target : {PIANO_OSK_AUTO, PIANO_OSK_PINNED, PIANO_OSK_ALWAYS}) {
+        auto fallback = [&](bool ready, bool waiting, bool enabled, bool running, bool active, bool known) {
+            return piano_osk_fallback(target, PIANO_OSK_SHOW, ready, waiting, enabled, running, active, known);
+        };
+        assert(fallback(false, true, false, false, false, true) == PIANO_OSK_NONE);
+        assert(fallback(false, false, true, false, false, true) == PIANO_OSK_SHOW);
+        assert(fallback(false, false, true, true, false, true) == PIANO_OSK_NONE);
+        assert(fallback(true, false, true, true, false, true) == PIANO_OSK_HIDE);
+        assert(fallback(true, false, true, true, false, false) == PIANO_OSK_NONE);
+        assert(fallback(false, false, false, true, false, false) == PIANO_OSK_NONE);
+        assert(fallback(true, false, true, true, true, true) == PIANO_OSK_NONE);
+    }
+    PianoOskRise rise{};
+    piano_osk_pressed(&rise, true);
+    piano_osk_focused(&rise, true);
+    piano_osk_set_mode(&rise, PIANO_OSK_AUTO);
+    assert(!rise.up);
+    piano_osk_set_mode(&rise, PIANO_OSK_PINNED);
+    assert(rise.up);
+}
+
+static void testLateDismissal() {
+    PianoOskPolicy p{};
+    auto step = [&](bool hidden, bool waiting, bool enabled, bool active, bool known) {
+        auto mode = piano_osk_mode(&p, false, 0, active, hidden);
+        auto d = piano_osk_evaluate(&p, false, 0, enabled, enabled, active, known);
+        return piano_osk_fallback(mode, d.action, false, waiting, enabled, enabled, active, known);
+    };
+    for (bool locked : {false, true}) {
+        piano_osk_init(&p);
+        p.request = PIANO_OSK_SHOW;
+        assert(step(false, true, false, false, true) == PIANO_OSK_NONE);
+        assert(step(false, false, false, false, true) == PIANO_OSK_SHOW);
+        p.protectedSession = locked;
+        assert(step(true, false, true, false, true) == (locked ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+        assert(!p.pinned && p.dismissed);
+        if (locked) {
+            p.protectedSession = false;
+            assert(step(false, false, true, true, true) == PIANO_OSK_NONE);
+            assert(step(false, false, true, false, false) == PIANO_OSK_NONE);
+            assert(step(false, false, true, false, true) == PIANO_OSK_HIDE);
+        }
+        assert(!p.restoreHidden);
+        assert(step(false, false, false, false, true) == PIANO_OSK_NONE);
+    }
+}
+
+static void testVisibility() {
+    const uint64_t mode = 32 | PIANO_OSK_ALWAYS;
+    uint64_t seen = piano_osk_reply(mode, true, true, true);
+    assert(seen == mode);
+    // The lock window arrives after the first slide. Zero withdraws the
+    // acknowledgement, whereas hidden would suppress the timeout fallback.
+    seen = piano_osk_reply(mode, true, true, false);
+    assert(!seen);
+    assert(piano_osk_fallback(PIANO_OSK_ALWAYS, PIANO_OSK_NONE, seen == mode,
+                              false, false, false, false, true) == PIANO_OSK_SHOW);
+    assert(!piano_osk_reply(mode, true, false, false));
+    assert(piano_osk_reply(mode, false, false, false) == (mode | PIANO_OSK_HIDDEN));
+}
+
+static void testReplacement() {
+    PianoOskSession s{1, 35, 35, true};
+    assert(!piano_osk_bind(&s, 1) && s.seen == 35);
+    assert(piano_osk_bind(&s, 2));
+    assert(s.device == 2 && !s.mode && !s.seen && !s.waiting);
+    s.mode = s.seen = 43;
+    assert(!piano_osk_unbind(&s, 1));
+    assert(s.device == 2 && s.seen == 43);
+    assert(piano_osk_unbind(&s, 2) && !s.device && !s.mode && !s.seen);
+}
+
+static void testLateFocus() {
+    PianoOskRise k{};
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    piano_osk_pressed(&k, false);
+    k.looks = 2;
+    piano_osk_finish_look(&k);
+    assert(k.tap);
+    piano_osk_finish_look(&k);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    piano_osk_focused(&k, false);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+}
+
+static void testMenuSession() {
+    assert(piano_osk_login_window(0));
+    assert(!piano_osk_login_window(501));
+    assert(!piano_osk_login_window(1));
+
+    PianoOskPolicy p = {};
+    piano_osk_resume(&p, true, false, false);
+    assert(piano_osk_request(&p, false, PIANO_OSK_CHANGE) == PIANO_OSK_RECONCILE);
+    p.request = PIANO_OSK_SHOW;
+    assert(piano_osk_evaluate(&p, true, 0, false, false, false, true).action == PIANO_OSK_SHOW);
+    assert(!p.protectedSession);
+
+    // A live lock must also win when the lock notification was missed.
+    assert(piano_osk_request(&p, true, PIANO_OSK_QUERY) == PIANO_OSK_IGNORE);
+    assert(p.protectedSession);
+    assert(piano_osk_request(&p, true, PIANO_OSK_CHANGE) == PIANO_OSK_IGNORE);
+    assert(p.protectedSession);
+}
+
+static void testMenuQuery() {
+    PianoOskPolicy p{};
+    PianoOskRise panel{};
+    bool lockOnly = false;
+    unsigned reconciles = 0;
+    auto reconcile = [&](bool ready, bool waiting) {
+        ++reconciles;
+        const bool restore = p.restoreHidden;
+        piano_osk_set_mode(&panel, piano_osk_mode(&p, false, 0, false, false));
+        auto d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
+        if (restore != p.restoreHidden) lockOnly = p.restoreHidden;
+        assert(piano_osk_fallback(panel.mode, d.action, ready, waiting, false, false, false, true) == PIANO_OSK_NONE);
+    };
+    unsigned publishes = 0;
+    auto receive = [&](PianoOskCommand command) {
+        auto result = piano_osk_request(&p, false, command);
+        if (result == PIANO_OSK_IGNORE) return;
+        if (result == PIANO_OSK_RECONCILE) reconcile(false, false);
+        if (!p.protectedSession) ++publishes;
+    };
+
+    // Manual Aqua, no keyboard. Hide the lock panel and let the timeout settle.
+    p.protectedSession = true;
+    reconcile(false, true);
+    assert(panel.up);
+    panel.up = false;
+    const uint64_t generation = 32 | panel.mode;
+    const auto seen = piano_osk_reply(generation, panel.up, false, false);
+    reconcile(seen == (generation | PIANO_OSK_HIDDEN), false);
+    assert(p.restoreHidden && lockOnly && panel.mode == PIANO_OSK_ALWAYS);
+
+    reconciles = 0;
+    // An unknown request must not consume the missed unlock before the query.
+    unsigned char before[sizeof(p)];
+    std::memcpy(before, &p, sizeof(p));
+    receive(PIANO_OSK_UNKNOWN);
+    assert(!std::memcmp(before, &p, sizeof(p)) && reconciles == 0 && publishes == 0);
+    receive(PIANO_OSK_QUERY);
+    assert(reconciles == 1 && publishes == 1 && !p.protectedSession && !p.restoreHidden && !lockOnly);
+    assert(panel.mode == PIANO_OSK_MANUAL);
+    piano_osk_pressed(&panel, false);
+    assert(!panel.up);
+
+    reconciles = publishes = 0;
+    std::memcpy(before, &p, sizeof(p));
+    receive(PIANO_OSK_QUERY);
+    assert(reconciles == 0 && publishes == 1 && !std::memcmp(before, &p, sizeof(p)));
+}
+
 int main() {
+    testMenuQuery();
+    testMenuSession();
+    assert(piano_osk_at_top(false, PIANO_OSK_ALWAYS, false, false));
+    assert(!piano_osk_at_top(true, PIANO_OSK_ALWAYS, false, false));
+    assert(!piano_osk_at_top(true, PIANO_OSK_AUTO, false, false));
+    assert(piano_osk_at_top(true, PIANO_OSK_AUTO, false, true));
+    assert(piano_osk_at_top(true, PIANO_OSK_ALWAYS, false, true));
+    assert(!piano_osk_at_top(true, PIANO_OSK_ALWAYS, true, true));
+    assert(!piano_osk_at_top(false, PIANO_OSK_ALWAYS, true, false));
+
+    testLateDismissal();
+    testVisibility();
+    testReplacement();
+    testLateFocus();
+    testNative();
+    testRise();
+    testLockedRestart();
+    testDeferredCoverHide();
+    testMenuAndLock();
+    testNeverStopSwitchControl();
     testProcessState();
     testDeviceClassification();
     testLetters();

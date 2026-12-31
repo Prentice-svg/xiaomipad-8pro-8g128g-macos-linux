@@ -62,7 +62,7 @@ struct PianoBtHciShim {
   size_t deferredReplyLen = 0;
 
   struct RxFramer {
-    uint8_t hdr[13] = {};   // through Link_Type in H4 Connection Complete
+    uint8_t hdr[14] = {};   // through SCO packet count in Read Buffer Size CC
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
@@ -75,10 +75,91 @@ struct PianoBtHciShim {
   } rxFramer;
 
   bool sawLeMaskThisFrame = false;
-  bool hasRandomAddress = false;
+  // The controller owns the bytes. Only a confirmed address can select random Own_Address_Type.
+  bool hasRandomAddress = false;  // Pending or confirmed across client close.
+  bool confirmedRandomAddress = false;
+  size_t pendingRandomAddresses = 0;
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
+  uint16_t scoCapacity = 0;
+
+  // UART worker only. WCN7860 stalled after four unanswered writes (mccding #32).
+  // Prime at most one frame and keep up to three on the host. Each
+  // complete RX packet permits one more write, never bank ticks across silence.
+  struct Voice {
+    static constexpr unsigned depth = 3;
+    static constexpr uint64_t lifetimeUs = 40000;  // mccding commit 886b670e5f, ScoStats::kStartupWaitUs
+    struct Packet {
+      uint64_t expires;
+      uint8_t data[4 + 255];  // H4 indicator, handle, one-byte length, payload
+    } packets[depth];
+    unsigned head = 0, count = 0;
+    uint16_t handle = 0;
+    bool active = false, cvsd = false, ready = false;
+    bool predatesLink = false;
+
+    void clear()
+    {
+      count = head = 0;
+      active = cvsd = ready = predatesLink = false;
+    }
+    void pop()
+    {
+      head = (head + 1) % depth;
+      --count;
+    }
+    void enqueue(const uint8_t *frame, uint64_t now)
+    {
+      if (count == depth) pop();  // Prefer current audio to delayed speech.
+      auto &packet = packets[(head + count++) % depth];
+      packet.expires = now + lifetimeUs;
+      for (unsigned i = 0; i < 4u + frame[3]; ++i) packet.data[i] = frame[i];
+    }
+  } voices[3]{};  // Bound storage even if a controller reports excess links.
+  bool sawVoiceLink = false;
+
+  Voice *findVoice(uint16_t handle)
+  {
+    for (auto &v : voices)
+      if (v.active && v.handle == handle) return &v;
+    return nullptr;
+  }
+
+  void closeVoice(uint16_t handle)
+  {
+    if (auto *v = findVoice(handle)) v->clear();
+    // Keep H4 aligned by draining only the old payload still on the tty.
+    if (txHave >= 4 && txBuf[0] == 3 && le16(txBuf + 1) == handle) {
+      txDiscard = txNeed - txHave;
+      txHave = txNeed = 0;
+      txReady = false;
+    }
+  }
+
+  void connectVoice(uint16_t handle, bool cvsd)
+  {
+    closeVoice(handle);
+    sawVoiceLink = true;
+    for (auto &v : voices) {
+      if (v.active) continue;
+      v.handle = handle;
+      v.active = true;
+      v.cvsd = cvsd;
+      v.ready = cvsd && scoCapacity > 1;
+      // For a split header the handle may still be unknown. Reject this
+      // frame only if it resolves to a link created after it started.
+      v.predatesLink = txHave && txBuf[0] == 3;
+      return;
+    }
+  }
+
+  static bool cvsdRate(const uint8_t *p)
+  {
+    return le16(p) == 8000 && !le16(p + 2) && le16(p + 4) == 8000 && !le16(p + 6);
+  }
+
+
   static constexpr uint16_t kNoHandle = 0xffffu;
   // Bound classic ACL tracking like the LE table. An untracked peer defaults to narrowband.
   struct ClassicAcl {
@@ -144,6 +225,22 @@ struct PianoBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  bool scanHeld = false;  // complete command in txBuf behind a direct scan enable
+
+  static bool scanEnable(uint16_t op) { return op == 0x200cu || op == 0x2042u; }
+
+  // Bluetooth Core Vol 4 Part E 7.8.10-11 and 7.8.64-65.
+  template <class Log>
+  static void logScanRefusal(const uint8_t *ev, size_t len, Log log)
+  {
+    CommandComplete cc;
+    CommandStatus cs;
+    const bool complete = parseCommandComplete(ev, len, cc) && cc.retLen == 1;
+    if (!complete && !parseCommandStatus(ev, len, cs)) return;
+    const uint16_t op = complete ? cc.opcode : cs.opcode;
+    const uint8_t status = complete ? cc.ret[0] : cs.status;
+    if (status && (scanEnable(op) || op == 0x200bu || op == 0x2041u)) log(op, status);
+  }
   uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
@@ -169,12 +266,14 @@ struct PianoBtHciShim {
       for (size_t i = 0; i < replyHoldLen; ++i) (void)filterRxByte(rxFramer, replyHold[i]);
       replyHoldLen = 0;
     }
+    for (auto &v : voices) v.clear();
     rxFramer.legacySco = 0;
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
     txReady = false;
     heldLen = 0;
+    scanHeld = false;
     rxHead = 0;
     rxLen = deferredReplyLen = 0;
     scanTrans = ScanTrans::Idle;
@@ -194,11 +293,14 @@ struct PianoBtHciShim {
   {
     translationReceived = false;
     for (auto &d : directCommands) d = DirectReplies{d.opcode};
-    hasRandomAddress = false;
+    hasRandomAddress = confirmedRandomAddress = false;
+    pendingRandomAddresses = 0;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     for (auto &acl : classicAcls) acl = ClassicAcl{};
+    for (auto &v : voices) v.clear();
     rxFramer.legacySco = 0;
+    scoCapacity = 0;
     scoMtu = 0;
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
@@ -292,14 +394,21 @@ struct PianoBtHciShim {
     size_t pending = 0;
     size_t received = 0;  // complete at UART, still pending ordered consumption
     bool orphaned = false;
+    bool enable = false;  // requested state for a direct LE scan enable
   };
   // All physical targets of expectedReplyOpcode(). Advertising parameters
   // for handles outside our cache pass through without a translation.
-  DirectReplies directCommands[5] = {{0x2041}, {0x2042}, {0x2035}, {0x2036}, {0x207f}};
+  DirectReplies directCommands[6] = {{0x200c}, {0x2041}, {0x2042}, {0x2035}, {0x2036}, {0x207f}};
   DirectReplies *directReplies(uint16_t opcode)
   {
     for (auto &d : directCommands)
       if (d.opcode == opcode) return &d;
+    return nullptr;
+  }
+  const DirectReplies *pendingScan() const
+  {
+    for (const auto &d : directCommands)
+      if (scanEnable(d.opcode) && d.pending && !d.orphaned) return &d;
     return nullptr;
   }
   bool directPending() const
@@ -392,6 +501,10 @@ struct PianoBtHciShim {
   bool recoveryFailed() const { return recovery == Recovery::Failed; }
   bool awaitingRecovery() const
   {
+    if (scanHeld) {
+      const auto *d = pendingScan();
+      return d && !d->received;
+    }
     if (recovery == Recovery::WaitReset) return true;
     if (recovery != Recovery::WaitLate || !heldLen || txReady) return false;
     for (const auto &d : directCommands)
@@ -400,8 +513,13 @@ struct PianoBtHciShim {
   }
   uint32_t replyWaitUs(uint64_t now) const
   {
-    if (!(translationSent() && !translationReceived) && !awaitingRecovery()) return 0;
-    return now < replyDeadlineUs ? uint32_t(replyDeadlineUs - now) : 1u;
+    const bool reply = (translationSent() && !translationReceived) || awaitingRecovery();
+    if (reply && now >= replyDeadlineUs) return 1u;
+    uint64_t deadline = reply ? replyDeadlineUs : 0;
+    for (const auto &v : voices)
+      if (v.count && (!deadline || v.packets[v.head].expires < deadline)) deadline = v.packets[v.head].expires;
+    if (!deadline) return 0;
+    return now < deadline ? uint32_t(deadline - now) : 1u;
   }
 
   bool expireReply(uint64_t now)
@@ -429,16 +547,20 @@ struct PianoBtHciShim {
   bool translating() const { return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle; }
   bool txPending() const
   {
+    for (const auto &v : voices)
+      if (v.count) return true;
     return txReady || txHave || txDiscard || synthTxLen || heldLen || translating();
   }
   bool hostBlocked() const
   {
-    return translating() || resetPending() || recoveryFailed() || deferredReplyLen;
+    return (scanHeld && pendingScan()) || translating() || resetPending() || recoveryFailed() || deferredReplyLen;
   }
   bool hasTxWork(bool hostQueued = false) const
   {
     const bool held = heldLen && !fencedOpcode() && !txHave && !txDiscard;
-    return txReady || synthTxLen != 0 || ((held || hostQueued) && !hostBlocked());
+    bool speech = false;
+    for (const auto &v : voices) speech |= v.ready && v.count && !txHave && !txDiscard;
+    return txReady || synthTxLen != 0 || ((speech || scanHeld || held || hostQueued) && !hostBlocked());
   }
   bool canDrainRx() const { return rxLen && rxFramer.pos == 0; }
   bool hasDrainableRx() const
@@ -501,7 +623,10 @@ struct PianoBtHciShim {
     switch (f[10] & 0x03u) {                // Air_Coding_Format
     case 0x00u:
       if (wideBand) coding = {0x05u, 0x04u, 32000u};
-      else coding = {0x02u, 0x04u, 16000u};
+      else {
+        if (le16(f + 10) != 0x0060 || !cvsdRate(f)) return;
+        coding = {0x02u, 0x04u, 16000u};
+      }
       break;
     case 0x03u:
       if (!accept && wideBand) coding = {0x05u, 0x04u, 32000u};
@@ -542,30 +667,19 @@ struct PianoBtHciShim {
   }
 
   // Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn (0x043d, 59 B, base=0)
-  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4): force non-HCI/non-test data paths
-  // to 0x00 (HCI Transport) and clear PCM/transport-unit fields per BT Core Spec Vol 4 Part E 7.1.45-7.1.46.
+  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4).
+  // Core Vol 4 Part E 7.1.45-46. Preserve the signed PCM representation.
   static void forceHciScoPath(uint8_t *p, size_t base)
   {
-    const size_t inPath = base + 50u, outPath = base + 51u;
-    const size_t inUnit = base + 52u, outUnit = base + 53u;
-    const size_t inFmt = base + 46u, outFmt = base + 47u;
-    const size_t inMsb = base + 48u, outMsb = base + 49u;
-    if (p[inPath] != 0x00u && p[inPath] != 0xffu) {
-      p[inPath] = 0x00u;
-      p[inUnit] = 0x00u;
-      p[inFmt] = 0x00u;
-      p[inMsb] = 0x00u;
-    } else if (p[inPath] == 0x00u && p[inUnit] != 0x00u) {
-      p[inUnit] = 0x00u;
+    p += base;
+    if (!cvsdRate(p + 2) || p[10] != 2 || p[15] != 2) return;
+    for (unsigned dir = 0; dir < 2; ++dir) {
+      const auto *rate = p + 24 + 4 * dir;
+      if (le16(rate) != 16000 || le16(rate + 2) || p[32 + 5 * dir] != 4 ||
+          le16(p + 42 + 2 * dir) != 16 || p[46 + dir] != 2 || p[50 + dir] == 0xff) return;
     }
-    if (p[outPath] != 0x00u && p[outPath] != 0xffu) {
-      p[outPath] = 0x00u;
-      p[outUnit] = 0x00u;
-      p[outFmt] = 0x00u;
-      p[outMsb] = 0x00u;
-    } else if (p[outPath] == 0x00u && p[outUnit] != 0x00u) {
-      p[outUnit] = 0x00u;
-    }
+    p[50] = p[51] = 0;  // HCI
+    p[52] = p[53] = 0;  // no external transport unit
   }
 
   // Offsets from Linux piano-v0.12.2 include/net/bluetooth/hci.h:
@@ -578,6 +692,13 @@ struct PianoBtHciShim {
   //   0x203c hci_cp_le_remove_adv_set.handle (0, len 1)
   //   0x2041 hci_cp_le_set_ext_scan_params.own_addr_type (0, len >= 3)
   //   0x2043 hci_cp_le_ext_create_conn.own_addr_type (1, len >= 10)
+  void completeRandomAddress(uint8_t status)
+  {
+    --pendingRandomAddresses;
+    if (!status) confirmedRandomAddress = true;
+    hasRandomAddress = confirmedRandomAddress || pendingRandomAddresses != 0;
+  }
+
   void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen)
   {
     if (opcode == 0x043du && plen == 59u) {
@@ -585,6 +706,7 @@ struct PianoBtHciShim {
     } else if (opcode == 0x043eu && plen == 63u) {
       forceHciScoPath(params, 4u);
     } else if (opcode == 0x2005u && plen == 6u) {
+      ++pendingRandomAddresses;
       hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
       // Every forwarded 0x2035 (already-created set or out-of-range handle >= kMaxAdvSets)
@@ -637,20 +759,19 @@ struct PianoBtHciShim {
       lastLeMaskTo = to;
       sawLeMaskThisFrame = true;
     } else if (opcode == 0x2006u && plen == 15u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], confirmedRandomAddress);
     } else if (opcode == 0x200bu && plen == 7u) {
-      stripRandomOwnAddr(params[5], hasRandomAddress);
+      stripRandomOwnAddr(params[5], confirmedRandomAddress);
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x200du && plen == 25u) {
-      stripRandomOwnAddr(params[12], hasRandomAddress);
+      stripRandomOwnAddr(params[12], confirmedRandomAddress);
     } else if ((opcode == 0x2036u && plen == 25u) || (opcode == 0x207fu && plen == 27u)) {
       const bool setHasRand =
           (params[0] < 64u && ((advSetRandomMask & (uint64_t(1) << params[0])) != 0)) ||
           (params[0] < kMaxAdvSets && ((advSetRandCachedMask & uint16_t(1u << params[0])) != 0));
-      stripRandomOwnAddr(params[10], hasRandomAddress || setHasRand);
+      stripRandomOwnAddr(params[10], confirmedRandomAddress || setHasRand);
       if (params[0] < kMaxAdvSets) {
         const uint8_t h = params[0];
         const bool wantRand = (params[10] == 0x01u || params[10] == 0x03u);
@@ -662,13 +783,12 @@ struct PianoBtHciShim {
         advRandTrans = AdvRandTrans::WaitParams;
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
-      stripRandomOwnAddr(params[0], hasRandomAddress);
+      stripRandomOwnAddr(params[0], confirmedRandomAddress);
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 2u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x2043u && plen >= 10u) {
-      stripRandomOwnAddr(params[1], hasRandomAddress);
+      stripRandomOwnAddr(params[1], confirmedRandomAddress);
     }
   }
 
@@ -766,6 +886,8 @@ struct PianoBtHciShim {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
         if (ccOp == 0x0c03u && f.total == 7u) {
           self->retireReset(false, b);
+        } else if (ccOp == 0x2005u && f.total == 7u && self->pendingRandomAddresses) {
+          self->completeRandomAddress(b);
         } else if (ccOp == 0x2035u && f.total == 7u) {
           if (self->pendingSetRandCount > 0u) {
             const PendingSetRand slot = self->pendingSetRandQ[self->pendingSetRandHead];
@@ -803,6 +925,8 @@ struct PianoBtHciShim {
         const uint16_t csOp = uint16_t(f.hdr[5]) | (uint16_t(b) << 8);
         if (csOp == 0x0c03u && f.total == 7u) {
           self->retireReset(true, f.hdr[3]);
+        } else if (csOp == 0x2005u && f.total == 7u && f.hdr[3] && self->pendingRandomAddresses) {
+          self->completeRandomAddress(f.hdr[3]);
         } else if (csOp == 0x2035u && f.total == 7u && self->pendingSetRandCount > 0u) {
           self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
           --self->pendingSetRandCount;
@@ -824,8 +948,6 @@ struct PianoBtHciShim {
       }
     } else if (f.patchCmdMask && f.pos == 25) {
       b = uint8_t(b | 0x0cu);
-    } else if (f.watchBufSize && f.pos == 9 && self) {
-      self->scoMtu = b;
     }
 
     if (f.hdr[0] == 0x04u && f.hdr[1] == 0x3eu && f.pos >= 3u) {
@@ -841,6 +963,14 @@ struct PianoBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
+      if (self && f.watchBufSize && f.total == 14) {
+        self->scoMtu = f.hdr[9];
+        self->scoCapacity = le16(f.hdr + 12);
+      }
+      if (self && f.hdr[0] == 3 && f.hdr[3] && (!self->scoMtu || f.hdr[3] <= self->scoMtu)) {
+        auto *v = self->findVoice(le16(f.hdr + 1));
+        if (v && v->cvsd) v->ready = true;
+      }
       // Core Spec Vol 4 Part E 7.7.3 and 7.7.5. Commit only complete, successful events.
       if (self && f.hdr[0] == 0x04u && f.total >= 7u && f.hdr[3] == 0x00u) {
         const uint16_t handle = uint16_t(f.hdr[4] | (f.hdr[5] & 0x0fu) << 8);
@@ -848,6 +978,9 @@ struct PianoBtHciShim {
           self->connectClassicAcl(handle, f.hdr + 6);
         else if (f.hdr[1] == 0x05u && f.total == 7u) {
           if (auto *acl = self->findClassicAcl(handle)) *acl = ClassicAcl{};
+          self->closeVoice(handle);
+        } else if (f.hdr[1] == 0x2c && f.total == 20 && (f.hdr[12] == 0 || f.hdr[12] == 2)) {
+          self->connectVoice(handle, b == 2);  // Synchronous Connection Complete, last byte Air_Mode
         }
       }
       if (f.watchLeFeat && self && f.total == 15u) {
@@ -984,7 +1117,7 @@ struct PianoBtHciShim {
     enable = enable ? 1u : 0u;
     filterDup = filterDup > 2u ? 1u : filterDup;
     scanType = scanType ? 1u : 0u;
-    stripRandomOwnAddr(oat, hasRandomAddress);
+    stripRandomOwnAddr(oat, confirmedRandomAddress);
     filterPolicy = uint8_t(filterPolicy & 0x03u);
     // BT Core Spec Vol 4 Part E 7.8.64: minimum LE Extended Scan interval/window is 0x0004 (2.5 ms);
     // fall back to 0x0010 (10 ms) when the SRS VSC leaves either field below spec minimum.
@@ -1099,6 +1232,7 @@ struct PianoBtHciShim {
     // command can reuse an orphaned opcode until its last reply drains.
     DirectReplies *direct = directReplies(opcode);
     if (direct && direct->pending) {
+      if (scanEnable(opcode) && !isCmdStatus && !replyHold[6]) leScanActive = direct->enable;
       --direct->pending;
       if (direct->received) --direct->received;
       if (!direct->orphaned) return;
@@ -1398,6 +1532,8 @@ struct PianoBtHciShim {
   template <class Take>
   int pullFrame(Take &&take, uint64_t now = 0)
   {
+    for (auto &v : voices)
+      while (v.count && now >= v.packets[v.head].expires) v.pop();
     if (txReady) return 1;
     if (synthTxLen > 0) {
       for (size_t i = 0; i < synthTxLen; ++i) txBuf[i] = synthTxBuf[i];
@@ -1408,6 +1544,7 @@ struct PianoBtHciShim {
       return 1;
     }
     if (hostBlocked()) return 0;
+    scanHeld = false;
     for (;;) {
       while (txDiscard > 0) {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
@@ -1420,11 +1557,23 @@ struct PianoBtHciShim {
         txHave = txNeed = heldLen;
         heldLen = 0;
       }
+      for (auto &voice : voices) {
+        if (txHave || !voice.count || !voice.ready) continue;
+        const auto *frame = voice.packets[voice.head].data;
+        txHave = txNeed = 4u + frame[3];
+        for (size_t i = 0; i < txHave; ++i) txBuf[i] = frame[i];
+        voice.pop();
+        voice.ready = false;
+        txReady = true;
+        return 1;
+      }
       if (txHave == 0) {
         uint8_t type = 0;
         if (!take(&type, 1u)) return 0;
         const size_t hdr = headerSize(type);
         if (!hdr) continue;  // Drop unknown H4 indicator instead of forwarding to WCN7860.
+        if (type == 3)
+          for (auto &v : voices) v.predatesLink = false;
         txBuf[0] = type;
         txHave = 1;
         txNeed = hdr;
@@ -1461,10 +1610,19 @@ struct PianoBtHciShim {
             continue;
           }
         }
+        // Preserve the recovery path above, where a Reset must be able to pass a stale retry.
+        const bool srsScan = opcode == 0xfdd0u && ((txBuf[3] == 11 && txBuf[5] == 1) ||
+                             (txBuf[3] >= 20 && txBuf[5] == 0x39)) && txBuf[4] == 4;
+        const bool bcmScan = opcode == 0xfe29u && txBuf[3] == 9;
+        if ((srsScan || bcmScan || scanEnable(opcode)) && pendingScan()) {
+          scanHeld = true;
+          replyDeadlineUs = now + kReplyTimeoutUs;
+          return 0;
+        }
         if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
           return 1;
         }
-        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+        if (bcmScan) {
           startBcmScanTranslation(txBuf + 4);
           return 1;
         }
@@ -1494,7 +1652,8 @@ struct PianoBtHciShim {
           txNeed = 0;
           return 2;
         }
-        sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        // A staged 0x2005 may be discarded on close. Count it only after UART transmission.
+        if (opcode != 0x2005u) sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
         enhanceScoCmd(opcode);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
@@ -1504,7 +1663,18 @@ struct PianoBtHciShim {
           txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
           ++leAclPbFixed;
         }
-      } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+      } else if (txBuf[0] == 0x03u) {
+        if (txBuf[3] && (!scoMtu || txBuf[3] <= scoMtu)) {
+          auto *v = findVoice(le16(txBuf + 1));
+          // Preserve raw passthrough until the first synchronous event.
+          // Once tracking links, never pass closed or untracked handles.
+          if (!sawVoiceLink || (v && !v->predatesLink && !v->cvsd)) {
+            txReady = true;
+            return 1;
+          }
+          if (v && !v->predatesLink && v->cvsd) v->enqueue(txBuf, now);
+        }
+        // Keep draining the tty so ACL and Disconnect can pass waiting speech.
         txHave = 0;
         txNeed = 0;
         continue;
@@ -1521,7 +1691,11 @@ struct PianoBtHciShim {
       translationReceived = false;
       replyDeadlineUs = now + kReplyTimeoutUs;
     } else if (txBuf[0] == kH4Command) {
-      if (DirectReplies *direct = directReplies(le16(txBuf + 1))) ++direct->pending;
+      if (le16(txBuf + 1) == 0x2005u) sanitizeStandardCmd(0x2005u, txBuf + 4, txBuf[3]);
+      if (DirectReplies *direct = directReplies(le16(txBuf + 1))) {
+        ++direct->pending;
+        if (scanEnable(direct->opcode)) direct->enable = txHave > 4 && txBuf[4] != 0;
+      }
     }
     if (txHave == 4 && txBuf[0] == 1 && txBuf[1] == 3 && txBuf[2] == 0x0c && !txBuf[3]) {
       if (pendingResets() == size_t(-1)) {

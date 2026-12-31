@@ -1594,7 +1594,26 @@ static void clocks()
     CHECK(a830PairClocks(rig.rings[A830Rings::Desktop],slot,iova,1000,now,&pair)==kIOReturnTimeout);   /* a CP that stands still */
 }
 
-/* The CP between its two rings, without a scheduler: the machine checks who writes what and when. */
+/* The SMMU line is live before the ring. No diagnostic reader may see the initial zeroed page as an attached ring. */
+static void ringPublication()
+{
+    NativeAdrenoRing ring;
+    uint32_t words[2048],memptrs[16];
+    NativeAdrenoRingIo io{};
+    io.cookie=&ring;
+    io.write32=[](void *,uint32_t,uint32_t) {return 0;};
+    io.read32=[](void *,uint32_t,uint32_t *) {return 0;};
+    io.more=[](void *)->IOReturn {return kIOReturnSuccess;};
+    io.barrier=[](void *cookie) {CHECK(!static_cast<NativeAdrenoRing *>(cookie)->attached());return 1;};
+    const auto attach=[&] {
+        return ring.attach(&io,words,sizeof words,0x200000,memptrs,sizeof memptrs,0x310000,{0,0,0,false,7});
+    };
+    CHECK(attach()==kIOReturnIOError && !ring.attached());
+    io.barrier=[](void *cookie) {CHECK(!static_cast<NativeAdrenoRing *>(cookie)->attached());return 0;};
+    CHECK(!attach() && ring.attached() && ring.completed()==7 && ring.lastSubmitted()==7);
+}
+
+/* The CP between rings, without a scheduler: the machine checks who writes what and when. */
 static void switching()
 {
     GpuTime clock;
@@ -1690,6 +1709,41 @@ static void switching()
     CHECK(!put(Low,43) && !put(High,44));
     rig.run();
     CHECK(done({44,43}) && !rings.failed() && rig.faults.empty());
+
+    /* GX wakes between dwords. Retry only the lost half, including on a return to an address already in the registers. */
+    const uint32_t smmu=A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,restore=A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR;
+    const Tags ordered={smmu,smmu+1,restore,restore+1,A8XX_CP_CONTEXT_SWITCH_CNTL};
+    unsigned covered[GpuRings::Count][4]={};
+    for(unsigned i=0;i<1024;++i) {
+        const unsigned at=(i/GpuRings::Count)%4,to=(rings.current()+1)%GpuRings::Count;
+        rig.writes.clear();
+        rig.drop_reg=ordered[at];
+        rig.drops=1;
+        Tags expected=ordered;
+        expected.insert(expected.begin()+at,ordered[at]);
+        CHECK(!put(to,45) && rig.writes==expected && !rig.drops);
+        rig.run();
+        CHECK(done({45}) && rings.current()==to && !rings.failed());
+        ++covered[to][at];
+    }
+    for(const auto &ring:covered)for(unsigned count:ring)CHECK(count==64);
+
+    /* Neither a later dword nor the switch request may follow a timeout. Recovery must make a fresh switch possible. */
+    for(unsigned at=0;at<4;++at) {
+        const unsigned from=rings.current(),to=(from+1)%GpuRings::Count;
+        rig.writes.clear();
+        rig.drop_reg=ordered[at];
+        rig.drops=NativeAdrenoRingWptrRetries;
+        Tags expected(ordered.begin(),ordered.begin()+at);
+        expected.insert(expected.end(),rig.drops,ordered[at]);
+        CHECK(put(to,46)==kIOReturnTimeout && rings.failed() && rings[from].poisoned());
+        CHECK(rig.writes==expected && !rig.drops && rig.ran.empty());
+        rig.drop_reg=rig.drops=0;
+        rig.recover(false);
+        CHECK(!put(Low,47));
+        rig.run();
+        CHECK(done({47}) && !rings.failed());
+    }
 }
 
 int main()
@@ -1697,7 +1751,7 @@ int main()
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();smallBudgets();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
-    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();switching();
+    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();ringPublication();switching();
     abandonedRings();lateFence();
     for(auto when:{Handoff::BeforeTimeout,Handoff::AtReport,Handoff::AfterReport,Handoff::Stuck,Handoff::Overdue})suspendHandoff(when);
     for(auto when:{Retirement::BeforeTick,Retirement::BetweenSamples,Retirement::AtReport})suspendSwitch(when);

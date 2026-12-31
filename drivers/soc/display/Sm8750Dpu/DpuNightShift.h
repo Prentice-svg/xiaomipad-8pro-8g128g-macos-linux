@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The composed location-9 white-point matrix (True Tone and Night Shift) and independent brightness correction on 27.3.
-// This opt-in path encodes macOS's matrix for the PCC and restores the captured base PCC on identity.
+// The composed location-9 white-point matrix and independent brightness correction on 27.3.
+// UCSC applies the boot-relative matrix in linear light before the inherited PCC.
 #pragma once
-#include "DpuPcc.h"
+#include "DpuUcsc.h"
 
 namespace sm8750dpu::pcc {
 
@@ -27,10 +27,21 @@ class NightShift {
     }
     // M1 observed zero matrices around display blanking. A zero matrix would black out the panel.
     if (blank) return Input::blank;
-    // corebrightnessd sends exact identity when True Tone (Harmony) and Night Shift (BLR) are both OFF,
-    // and ramps location 9 during LoginWindow boot. Apply the composed matrix directly so neither a
-    // mid-ramp frame nor True Tone locks a wrong baseline.
-    matrix_ = identityInput ? identity() : d.m;
+    // Location 9 includes adaptation even with Night Shift OFF. It is not a
+    // panel calibration for this GOP framebuffer. Capture once, before any
+    // slider changes; blanking, mode sets and wake must never rebase it.
+    // There is no Night Shift enable bit in this ABI: qualification must boot
+    // with Night Shift OFF. A persisted warm startup cannot be distinguished.
+    if (!haveReference_) {
+      Matrix inverse;
+      if (!invertReference(d.m, inverse)) return Input::invalid;
+      reference_ = d.m;
+      inverseReference_ = inverse;
+      haveReference_ = true;
+    }
+    // M = relative * reference, hence relative = M * inverse(reference).
+    // Preserve explicit identity reset, and exact reference/bypass restoration.
+    matrix_ = identityInput || same(d.m, reference_) ? identity() : multiply(d.m, inverseReference_, 4 * kOne);
     if (identityInput) correction_ = kOne;
     return Input::accepted;
   }
@@ -38,10 +49,12 @@ class NightShift {
   void setCorrection(uint32_t gain) { correction_ = gain; }
   bool neutral() const { return isIdentity(matrix_) && correction_ == kOne; }
 
-  Matrix corrected(const Matrix &base = identity()) const
+  ucsc::Words ucsc() const { return isIdentity(matrix_) ? ucsc::Words{} : ucsc::words(matrix_); }
+  bool corrects() const { return correction_ != kOne; }
+
+  Matrix corrected(const Matrix &base) const
   {
-    // The base holds encoded values already. The limit is above the PCC's range: the clamp to that comes after the gain.
-    Matrix m = multiply(base, encode(matrix_), 48 * kOne);
+    Matrix m = base;
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;
@@ -52,18 +65,47 @@ class NightShift {
   }
 
  private:
+  static bool invertReference(const Matrix &m, Matrix &inverse)
+  {
+    // Adjugate in Q32, determinant in Q48. decodeS3132 bounds inputs to
+    // +-4, so all intermediate products fit int64_t (no FP / 128-bit divide).
+    int64_t adj[3][3];
+    for (unsigned o = 0; o < 3; ++o)
+      for (unsigned i = 0; i < 3; ++i)
+        adj[o][i] = int64_t(m.m[(i + 1) % 3][(o + 1) % 3]) * m.m[(i + 2) % 3][(o + 2) % 3] -
+                    int64_t(m.m[(i + 1) % 3][(o + 2) % 3]) * m.m[(i + 2) % 3][(o + 1) % 3];
+    int64_t det = 0;
+    for (unsigned i = 0; i < 3; ++i) det += int64_t(m.m[0][i]) * adj[i][0];
+    // Refuse a singular / small-determinant reference without consuming it;
+    // also bound its inverse below, so noise cannot be amplified arbitrarily.
+    if (det > -(1ll << 42) && det < (1ll << 42)) return false;   // |det| < 1/64
+    det /= kOne;   // Q32, avoids overflowing the inverse numerator
+    Matrix result;
+    for (unsigned o = 0; o < 3; ++o)
+      for (unsigned i = 0; i < 3; ++i) {
+        const int64_t q = adj[o][i] * kOne / det;
+        if (q < -4 * kOne || q > 4 * kOne) return false;
+        result.m[o][i] = int32_t(q);
+      }
+    inverse = result;
+    return true;
+  }
+
   Matrix matrix_ = identity();
+  Matrix reference_ = identity(), inverseReference_ = identity();
+  bool haveReference_ = false;
   uint32_t correction_ = kOne;
 };
 
 struct PanelPcc {
   unsigned dspps = 0;
   Program dspp[kDsppCount]{};
+  ucsc::Words ucsc{};
 };
 
 inline bool same(const PanelPcc &a, const PanelPcc &b)
 {
-  if (a.dspps != b.dspps) return false;
+  if (a.dspps != b.dspps || a.ucsc != b.ucsc) return false;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
@@ -96,9 +138,9 @@ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
 
 inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state)
 {
-  if (state.neutral()) return base;
-  PanelPcc result{};
-  result.dspps = base.dspps;
+  PanelPcc result = base;
+  result.ucsc = state.ucsc();
+  if (!state.corrects()) return result;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((base.dspps >> d) & 1u)) continue;
     Matrix baseMatrix = identity();
@@ -114,6 +156,7 @@ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state
 
 struct NightShiftApply {
   Apply result;
+  ucsc::Staged pipes;
   bool attempted = false, restored = false;
 };
 
@@ -122,10 +165,24 @@ NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &w
 {
   NightShiftApply update;
   if (!validPanelDspps(path) || path.dspps != wanted.dspps || (!replay && same(wanted, last))) return update;
+  const auto put = [&](const PanelPcc &c) {
+    update.pipes = ucsc::stage(io, unsigned(path.ctl), c.ucsc);
+    Apply a;
+    if (update.pipes.refused) {
+      a.why = "a UCSC store was refused";
+      return a;
+    }
+    a = applyPrograms(io, path, c.dspp, update.pipes.flush);
+    if (a.ok && !ucsc::holds(io, update.pipes, c.ucsc)) {
+      a.ok = false;
+      a.why = "a UCSC control word did not read back";
+    }
+    return a;
+  };
   update.attempted = true;
-  update.result = applyPrograms(io, path, wanted.dspp);
+  update.result = put(wanted);
   if (update.result.ok) last = wanted;
-  else update.restored = applyPrograms(io, path, last.dspp).ok;
+  else update.restored = put(last).ok;
   return update;
 }
 

@@ -211,14 +211,16 @@ void A830Dcvs::noteUnderruns(uint32_t total)
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
+    governor_.shown(done);
+    if(!due)return;
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
-    if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
-    const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    const bool two=since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE);
+    const uint32_t ran=two?0:khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
 #if !defined(GPU_HOST_TEST)
-    if(done>since && due>since)
+    if(ran && done>since && due>since)
         pianoTrace(&piano_trace_gpu,kPianoTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
 #endif
 }
@@ -264,11 +266,16 @@ void A830Dcvs::noteCeiling() {
 uint64_t A830Dcvs::serviceTick(uint64_t now)
 {
     if(!initialized_)return now+ms(1000);
+    account(now);
     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
     if(recovery_ && recovery_->pending()) {
         recovery_->runPending();
         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
         now=env_.nowNs(env_.context);
+        /* The phase on return no longer describes the time spent restarting the GMU. */
+        residencyNs_[0]+=now-lastAccount_;
+        stats_.levelNs[0]+=now-lastAccount_;
+        lastAccount_=now;
     }
     if(recovery_ && recovery_->lost()) {
         publishThermal(false);
@@ -307,7 +314,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(active) {
         /* After a wake or a recovery the GMU runs what it was started with. */
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
-            account(now);
             bus_=power_->votedBus();
             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
@@ -333,7 +339,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
         haveSample_=false;
-        account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         governor_.pause();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);

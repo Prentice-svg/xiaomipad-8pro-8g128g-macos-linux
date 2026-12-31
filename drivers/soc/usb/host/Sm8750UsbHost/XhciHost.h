@@ -511,8 +511,7 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
     b.why = "the core is not powered/clocked: nothing written";
     return b;
   }
-  const uint32_t qsGenNow = h.rd(kQscratch + kQsGeneralCfg);
-  if (sw.pipeSelected || !utmiAsPipeBits(qsGenNow) || (qsGenNow & kQsPipeUtmiClkDis)) {
+  if (sw.pipeSelected && utmiAsPipeBits(sw.found.qsGeneral)) {
     if (!selectUtmiAsPipe(h, b.stores, b.glueStores) || !h.glueClocked()) {
       b.why = "glue clock lost restoring UTMI-as-PIPE";
       return b;

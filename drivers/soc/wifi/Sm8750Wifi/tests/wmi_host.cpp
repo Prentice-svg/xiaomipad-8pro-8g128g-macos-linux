@@ -23,6 +23,9 @@
 //             placeholder, told apart from a tablet that has its own.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
 #include "WifiLink.h"
+#include "WifiProfile.h"
+#include "WifiSta.h"
+#include "WifiWlfw.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -469,6 +472,7 @@ struct Firmware {
     const uint32_t ssidLength = ssid ? uint32_t(std::strlen(ssid)) : 0;
     frame.resize(kDot11HeaderBytes + kDot11BeaconFixedBytes + 2 + ssidLength + 3, 0);
     frame[0] = uint8_t(probe ? kDot11SubtypeProbeResponse : kDot11SubtypeBeacon);
+    std::memcpy(frame.data() + 10, bssid, 6);
     std::memcpy(frame.data() + 16, bssid, 6);                  // the third address: the network's own
     frame[kDot11HeaderBytes + 10] = 0x11;                      // the capability, low byte
     uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
@@ -1600,6 +1604,7 @@ static void testScanCapacity()
     {
       frame[0] = uint8_t(kDot11SubtypeBeacon);
       const uint8_t mac[6] = {0x02, 0x40, 0x00, uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+      std::memcpy(frame + 10, mac, 6);
       std::memcpy(frame + 16, mac, 6);
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 4;
@@ -1947,6 +1952,7 @@ static void testCodec()
   uint8_t frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 2 + 4] = {};
   frame[0] = uint8_t(kDot11SubtypeBeacon);
   const uint8_t bssid[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};
+  std::memcpy(frame + 10, bssid, 6);
   std::memcpy(frame + 16, bssid, 6);
   frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
   frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 4;
@@ -2040,6 +2046,7 @@ static void testOffice()
     {
       frame[0] = uint8_t(kDot11SubtypeBeacon);
       const uint8_t mac[6] = {0x02, 0x10, 0x20, 0x30, a, b};
+      std::memcpy(frame + 10, mac, 6);
       std::memcpy(frame + 16, mac, 6);
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 6;
@@ -2155,6 +2162,83 @@ static void testScanAddRenameAndHidden()
     ScanEntry *e = scanAdd(list, makeRx(fOld, -40));
     CHECK(e && list.count == 1 && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "OldNet", 6) == 0);
     CHECK(e->security.rsn && e->rsnElementLength > 0 && e->dtimPeriod == 3);
+    auto secured = wpa2Ies;
+    secured.insert(secured.end(), {244, 1, 0x20});
+    scanAdd(list, makeRx(buildFrame(secured)));
+    const std::vector<uint8_t> visible(wpa2Ies.begin(), wpa2Ies.begin() + 11);
+    auto update = [&](std::initializer_list<uint8_t> tail, uint8_t type = kDot11SubtypeBeacon, uint8_t cap = 1) {
+      auto ies = visible;
+      ies.insert(ies.end(), tail);
+      CHECK(scanAdd(list, makeRx(buildFrame(ies, type, cap))) == e);
+    };
+    auto protectedEntry = [&] {
+      CHECK(e->security.rsn && !e->security.truncated && e->rsnElementLength == 22 && e->rsnxeLength == 3);
+    };
+    update({}, kDot11SubtypeProbeResponse);
+    protectedEntry();
+    update({}, kDot11SubtypeBeacon, 0x11);
+    protectedEntry();
+    update({48});
+    protectedEntry();
+    update({48, 20, 1, 0});
+    protectedEntry();
+    update({48, 1, 1});
+    protectedEntry();
+    update({48, 3, 1, 0, 0});
+    protectedEntry();
+    update({221, 3, 0, 0x50, 0xf2});
+    protectedEntry();
+    update({221, 4, 0, 0x50, 0xf2, 1});
+    protectedEntry();
+    update({255, 1, 35});
+    protectedEntry();
+    update({255, 1, 36});
+    protectedEntry();
+    update({255, 0});
+    protectedEntry();
+    update({61, 0});
+    protectedEntry();
+    update({61, 2, 36, 0});
+    protectedEntry();
+    update({192, 3, 1, 42, 0});
+    protectedEntry();
+    update({221, 7, 0, 80, 242, 1, 1, 0, 42});
+    protectedEntry();
+    update({221, 22, 0, 80, 242, 1, 1, 0, 0, 80, 242, 2,
+            1, 0, 0, 80, 242, 2, 2, 0, 0, 80, 242, 2});  // missing second AKM
+    protectedEntry();
+    auto renamed = buildFrame({0, 3, 'B', 'a', 'd'}, kDot11SubtypeBeacon, 1);
+    renamed[10] ^= 2;
+    scanAdd(list, makeRx(renamed, -10));
+    CHECK(e->ssidLength == 6 && !std::memcmp(e->ssidRaw, "OldNet", 6) && e->rssi == -40);
+    protectedEntry();
+    auto untrusted = buildFrame(visible, kDot11SubtypeBeacon, 1);
+    untrusted[10] ^= 2;   // unrelated transmitter
+    scanAdd(list, makeRx(untrusted));
+    protectedEntry();
+    untrusted[10] ^= 2;
+    untrusted[1] = 4;     // more fragments follow, even though this IE ends cleanly
+    scanAdd(list, makeRx(untrusted));
+    protectedEntry();
+    update({244, 1, 1});
+    protectedEntry();
+    update({0, 0});
+    protectedEntry();
+    update({});
+    CHECK(!e->security.rsn && !e->security.wpa1 && !e->rsnElementLength && !e->rsnxeLength && !e->rsnxeMalformed);
+    for (auto byte : e->rsnElement) CHECK(!byte);
+    for (auto byte : e->rsnxe) CHECK(!byte);
+    stadetail::SecurityChoice choice{};
+    CHECK(stadetail::selectSecurity(Sm8750WifiSecOpen, *e, choice));
+    CHECK(!stadetail::selectSecurity(Sm8750WifiSecWpa2Psk, *e, choice));
+    CHECK(!stadetail::selectSecurity(Sm8750WifiSecSae, *e, choice));
+    scanAdd(list, makeRx(buildFrame(secured)));
+    protectedEntry();
+    update({221, 22, 0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2,
+            1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50, 0xf2, 2});
+    CHECK(e->security.wpa1 && !e->security.rsn && !e->rsnElementLength && !e->rsnxeLength);
+    update({});
+    CHECK(!e->security.wpa1);
 
     const std::vector<uint8_t> openIes = {0, 6, 'N', 'e', 'w', 'N', 'e', 't', 3, 1, 36};
     const auto fNew = buildFrame(openIes, kDot11SubtypeBeacon, 0x01);
@@ -2207,11 +2291,94 @@ static void testScanAddRenameAndHidden()
   }
 }
 
+static void testCeShadow()
+{
+  uint32_t shadow[kShadowRegisters] = {};
+  const unsigned shadowCount = shadowList(shadow, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
+  CHECK(shadowCount == kShadowPlannedCount);
+
+  struct ShadowDevice {
+    Device dev;
+    const uint32_t *map = nullptr;
+    uint32_t mapCount = 0;
+    std::vector<uint32_t> runtimeWrites;
+    bool trackRuntime = false;
+    static uint32_t read(void *ctx, uint32_t address)
+    {
+      return Device::read(&static_cast<ShadowDevice *>(ctx)->dev, address);
+    }
+    static void write(void *ctx, uint32_t address, uint32_t value)
+    {
+      auto &s = *static_cast<ShadowDevice *>(ctx);
+      if (s.trackRuntime) s.runtimeWrites.push_back(address);
+      if (address >= kShadowBase && address < kShadowBase + 4u * s.mapCount && ((address - kShadowBase) & 3u) == 0) {
+        const uint32_t idx = (address - kShadowBase) / 4u;
+        Device::write(&s.dev, s.map[idx], value);
+        return;
+      }
+      Device::write(&s.dev, address, value);
+    }
+  } sd;
+  sd.map = shadow;
+  sd.mapCount = shadowCount;
+  const ChipIo io{&sd, &ShadowDevice::read, &ShadowDevice::write};
+
+  Arena arena;
+  arena.va = sd.dev.memory.data();
+  arena.bus = kBusBase;
+  arena.bytes = uint32_t(sd.dev.memory.size());
+  Ce ce;
+  CHECK(cePlan(ce, arena, kCePipeMaskWithHtt));
+  CHECK(ceBindShadow(ce, shadow, shadowCount) == 7);
+  unsigned slot = 29;
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc) CHECK(pipe.src.shadow == kShadowBase + 4 * slot++);
+    if (pipe.hasDst) {
+      CHECK(pipe.dst.shadow == kShadowBase + 4 * slot++);
+      CHECK(pipe.status.shadow == kShadowBase + 4 * slot++);
+    }
+  }
+
+  ceProgram(ce, io, kMsiAddress);
+  sd.trackRuntime = true;
+  for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, io, i);
+  const int buf = ceClaim(ce);
+  CHECK(buf >= 0);
+  const uint8_t msg[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  std::memcpy(ce.tx[buf].va, msg, sizeof msg);
+  CHECK(ceSend(ce, io, kCePipeMsgOut, unsigned(buf), sizeof msg, 0x55));
+  sd.dev.toHost.push_back({kCePipeMsgIn, {9, 8, 7, 6}});
+  sd.dev.run();
+  unsigned rxSeen = 0, txSeen = 0;
+  cePoll(ce, io, [&](uint32_t kind, uint32_t, const uint8_t *, uint32_t, uint32_t) {
+    if (kind == kCeReceived) ++rxSeen;
+    if (kind == kCeSent) ++txSeen;
+  });
+  CHECK(rxSeen == 1 && txSeen == 1 && !sd.runtimeWrites.empty());
+  for (uint32_t addr : sd.runtimeWrites) {
+    CHECK(addr >= kShadowBase && addr < 0xfe0u);
+    CHECK(addr < kUnitCe0Src);
+  }
+  arena.used = 0;
+  CHECK(cePlan(ce, arena, kCePipeMaskLevel6));
+  CHECK(!ce.shadowed && !ce.pipes[4].hasSrc && !ce.pipes[4].src.shadow);
+  CHECK(ceBindShadow(ce, shadow, shadowCount) == 6);
+  CHECK(ceBindShadow(ce, nullptr, 0) == 0 && ce.shadowed == 0);
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc) CHECK(pipe.src.shadow == 0);
+    if (pipe.hasDst) CHECK(pipe.dst.shadow == 0 && pipe.status.shadow == 0);
+  }
+  sd.runtimeWrites.clear();
+  CHECK(cePostRx(ce, io, kCePipeMsgIn) > 0);
+  CHECK(sd.runtimeWrites.size() == 1 && sd.runtimeWrites[0] == ce.pipes[kCePipeMsgIn].dst.r2);
+}
+
 int main()
 {
   testCodec();
   testTransport();
   testRings();
+  testCeShadow();
   testLadder();
   testRadioSetup();
   testReceiveBuffers();

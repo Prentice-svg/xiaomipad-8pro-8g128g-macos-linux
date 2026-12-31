@@ -336,7 +336,7 @@ struct FrameOptions {
         uint64_t items[4] = {};
         uint32_t n = 0;
         pv.arrayItems(ref, items, 4, n);
-        for (uint32_t i = 0; i < n && i < 4 && referenceCount < 4; ++i)
+        for (uint32_t i = 0; i < n && i < 4; ++i)
           pv.forEachDict(items[i], [&](const char *rk, uint64_t rv) {
             if (referenceCount < 4 && !strcmp(rk, "ReferenceFrameNumDriver") && pv.asInt(rv, v))
               references[referenceCount++] = v;
@@ -615,9 +615,10 @@ struct EncSettings {
     if (!allowTemporal) return 0;
     if (clientControl) return INT32_MAX; // Linux iris_hfi_gen2.c GOP_SIZE maximum
     uint32_t interval = maxKeyFrameInterval;
-    if (!interval && maxKeyFrameDurationMs) {
+    if (maxKeyFrameDurationMs) {
       const uint64_t frames = (uint64_t(maxKeyFrameDurationMs) * uint64_t(fps) + 500) / 1000;
-      interval = frames > 1 ? uint32_t(frames) : 1;
+      const uint32_t durationInterval = frames > 1 ? uint32_t(frames) : 1;
+      if (!interval || durationInterval < interval) interval = durationInterval;
     }
     if (!interval) interval = fps * 2;
     if (interval > 600) interval = 600;

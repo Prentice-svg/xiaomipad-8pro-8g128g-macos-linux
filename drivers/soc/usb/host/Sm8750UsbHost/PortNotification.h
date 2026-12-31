@@ -1,86 +1,175 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The DSP's USB-C port notification (PMIC GLINK owner 0x800c, opcode 0x16) and what the connector's pins carry by it. Portable, no I/O.
-// struct usbc_notify, as Linux drivers/soc/qcom/pmic_glink_altmode.c reads it (exactly 32 bytes): the GLINK header with the SVID in
-// the opcode's bits 31:16, the port @12, the orientation @13 (0 normal, 1 reverse, else none), the mux state @14 and, for DisplayPort,
-// @20 the pin assignment (5:0, 1 A .. 6 F), HPD (6) and IRQ_HPD (7).
+// PortPins adapted from UniXNU-xiaomipad8pro 751a0a12 via onepluspad-2pro-macos 4c19514f.
 #pragma once
-#include <stdint.h>
+#include "Ucsi.h"
 #include <Sm8750UsbcPort.h>
 
 namespace sm8750usbhost {
-namespace dpport {
 
-enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
-constexpr uint32_t kNotifyBytes = 32;
-constexpr uint16_t kSvidDp = 0xff01;
-
-struct PortNotification {
-  uint8_t orientation = 0xff, mux = kMuxNone, pin = 0;   // pin, hpd, irq: DisplayPort's
-  uint16_t svid = 0;
-  bool hpd = false, irq = false;
-};
-// Whether it is one, of the tablet's connector (port 0).
-inline bool decodePort(const uint8_t *d, uint32_t length, PortNotification &n)
-{
-  const auto word = [d](unsigned at) { return uint32_t(d[at]) | uint32_t(d[at + 1]) << 8 | uint32_t(d[at + 2]) << 16 | uint32_t(d[at + 3]) << 24; };
-  if (length != kNotifyBytes || word(0) != 0x800c || word(4) != 2 || (word(8) & 0xff) != 0x16 || d[12]) return false;
-  n = {};
-  n.orientation = d[13];
-  n.mux = d[14];
-  n.svid = uint16_t(word(8) >> 16);
-  if (n.svid == kSvidDp) {
-    n.pin = d[20] & 0x3f;
-    n.hpd = d[20] & 0x40;
-    n.irq = d[20] & 0x80;
-  }
-  return true;
-}
-
-// The connector's pins, by the notifications so far. Counted, so that a pass that comes late misses no replug and no interrupt.
+// One snapshot under the relay lock. Even if a pass spans a whole unplug /
+// replug, the plug count changes. IRQ alone must not cancel link training.
 struct PortPins {
-  PortNotification now;     // the last one
-  bool hpd = false;         // a display behind the pins
-  uint32_t plugs = 0, irqs = 0;
+  sm8750ucsi::PortNotification now{};
+  Sm8750PortDisplay display{};
+  uint32_t events = 0, sequence = 0;
+  bool received = false;
 
-  // Whether more than an interrupt came.
-  bool take(const PortNotification &n)
+  bool accept(uint32_t seq)
   {
-    const bool high = n.mux != kMuxNone && n.hpd;   // DisplayPort without a connection is the safe state
-    const bool changed = high != hpd || n.mux != now.mux || n.orientation != now.orientation || n.svid != now.svid || n.pin != now.pin;
-    plugs += high && !hpd;
-    irqs += high && n.irq;
-    hpd = high;
-    now = n;
+    if (received && int32_t(seq - sequence) <= 0) return false;
+    received = true;
+    sequence = seq;
+    return true;
+  }
+
+  bool take(const sm8750ucsi::PortNotification &p)
+  {
+    using namespace sm8750ucsi;
+    ++events;
+    now = p;
+    const unsigned pin = p.dp & 63;
+    uint8_t lanes = 0;
+    if (p.full && p.svid == kSvidDp && p.orientation <= 1) {
+      if (p.mux == kMuxDp4 && (pin == 3 || pin == 5)) lanes = 4;
+      if (p.mux == kMuxUsb3Dp && (pin == 4 || pin == 6)) lanes = 2;
+    }
+    const bool high = lanes && (p.dp & 0x40);
+    const uint8_t orientation = lanes ? p.orientation : 0;
+    const bool changed = high != display.hpd || lanes != display.lanes || orientation != display.orientation;
+    display.plugs += high && !display.hpd;
+    display.irqs += high && (p.dp & 0x80);
+    display.hpd = high;
+    display.orientation = orientation;
+    display.lanes = lanes;
     return changed;
   }
 
-  // C and E give DisplayPort all four lanes, D and F two of them beside USB 3; Linux's switch driver (fsa4480_set) refuses A and B.
-  uint8_t displayLanes() const
+  int usbOrientation(unsigned witness) const
   {
-    if (now.orientation > 1) return 0;
-    if (now.mux == kMuxDp4 && (now.pin == 3 || now.pin == 5)) return 4;
-    if (now.mux == kMuxUsb3Dp && (now.pin == 4 || now.pin == 6)) return 2;
-    return 0;
-  }
-  Sm8750PortDisplay display(bool awake) const
-  {
-    const uint8_t lanes = displayLanes();
-    return {.lanes = lanes, .orientation = uint8_t(lanes ? now.orientation : 0), .hpd = lanes && hpd, .awake = awake, .plugs = plugs, .irqs = irqs};
+    if (display.lanes == 4) return -1;
+    if (display.lanes == 2) return display.orientation;
+    return witness == 1 || witness == 2 ? int(witness - 1) : -1;
   }
 };
 
-inline const char *muxName(uint8_t mux)
-{
-  switch (mux) {
-    case kMuxNone: return "no connection";
-    case kMuxUsb3: return "USB 3";
-    case kMuxDp4: return "DisplayPort on 4 lanes";
-    case kMuxUsb3Dp: return "USB 3 and DisplayPort on 2 lanes";
-    case kMuxTunnel: return "tunnelling";
-    default: return "unknown";
+// Only the port thread changes the loan. A failed PIPE start must not
+// repeatedly re-loan the same pins. A different assignment gets a new try.
+struct LaneLoan {
+  int requested = -1;
+  bool usb3 = false;
+  bool reassign(int next) const
+  {
+    return next != requested && (usb3 || next >= 0);
   }
-}
+};
 
-}  // namespace dpport
-}  // namespace sm8750usbhost
+// The port thread owns the handshake. Only the power callback writes on.
+// A successful add queues an asynchronous connection, even if XNU could
+// not allocate it. Wait for kOn without ever submitting the same add again.
+struct PortPower {
+  enum Step { parent, attach, driver, request, awake };
+  bool attached = false, registered = false, requested = false, on = false, failed = false;
+  unsigned attempts = 0;
+  uint64_t nextRetryMs = 0, waitUntilMs = 0;
+
+  bool ready() const
+  {
+    return attached && registered && requested && !failed && __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+  }
+  void power(bool up) { __atomic_store_n(&on, up, __ATOMIC_RELEASE); }
+
+  void fail()
+  {
+    failed = true;
+    nextRetryMs = waitUntilMs = 0;
+  }
+
+  template<class Call>
+  bool submit(Step step, uint64_t now, Call &call)
+  {
+    if (!call(step)) {
+      if (++attempts >= 5) fail();
+      else nextRetryMs = now + (250u << (attempts - 1));
+      return false;
+    }
+    attempts = 0;
+    nextRetryMs = 0;
+    if (step == attach) attached = true;
+    else if (step == driver) registered = true;
+    else requested = true;
+    waitUntilMs = now + 10000;
+    return true;
+  }
+
+  // Called after acknowledging kOff. Registration can deliver an initial
+  // kOff while the request for kOn still needs a retry.
+  template<class Call>
+  uint64_t sleep(bool pmReady, uint64_t now, Call call)
+  {
+    if (pmReady) {
+      nextRetryMs = waitUntilMs = 0; // give the next wake its own parent probe
+      return 0;
+    }
+    if (failed || !waitUntilMs) return 0;
+    if (now >= waitUntilMs) fail();
+    else if (registered && !requested && now >= nextRetryMs) submit(request, now, call);
+    return nextRetryMs && nextRetryMs < waitUntilMs ? nextRetryMs : waitUntilMs;
+  }
+
+  // Return permission for this pass only. Parent clocks can lag our kOn.
+  template<class Call>
+  bool advance(bool enabled, uint64_t now, Call call)
+  {
+    if (!enabled || failed) return false;
+    if (!waitUntilMs) waitUntilMs = now + 10000;
+    if (!requested && now >= waitUntilMs) {
+      fail();
+      return false;
+    }
+    if (!requested && now < nextRetryMs) return false;
+    if (!attached && !call(parent)) {
+      nextRetryMs = now + 250;
+      return false;
+    }
+    while (!requested) {
+      const Step step = !attached ? attach : !registered ? driver : request;
+      if (!submit(step, now, call)) return false;
+    }
+    if (ready()) {
+      if (call(awake)) {
+        nextRetryMs = waitUntilMs = 0;
+        return true;
+      }
+      if (now >= waitUntilMs) fail();
+      else nextRetryMs = now + 250;
+    } else if (now >= waitUntilMs) {
+      fail();
+    } else {
+      nextRetryMs = waitUntilMs; // setPowerState kicks the thread
+    }
+    return false;
+  }
+};
+
+struct DisplayPass {
+  using Callback = bool (*)(void *, const Sm8750PortDisplay *);
+  Callback callback = nullptr;
+  void *context = nullptr;
+  bool stale = false;
+
+  void attach(Callback pass, void *ctx)
+  {
+    context = ctx;
+    __atomic_store_n(&callback, pass, __ATOMIC_RELEASE);
+  }
+  bool run(const Sm8750PortDisplay &port)
+  {
+    auto pass = __atomic_load_n(&callback, __ATOMIC_ACQUIRE);
+    return !pass || pass(context, &port);
+  }
+  void invalidate() { __atomic_store_n(&stale, true, __ATOMIC_RELEASE); }
+  void begin() { __atomic_store_n(&stale, false, __ATOMIC_RELEASE); }
+  bool changed() const { return __atomic_load_n(&stale, __ATOMIC_ACQUIRE); }
+};
+
+} // namespace sm8750usbhost

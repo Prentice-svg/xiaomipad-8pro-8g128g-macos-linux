@@ -3,7 +3,10 @@
 // slices and rate control for a timing and the picture parameter set. Linux drivers/gpu/drm/display/drm_dsc_helper.c; the slices and
 // their height are Qualcomm's (msm/dp/dp_panel.c dp_panel_dsc_prepare_basic_params).
 #pragma once
-#include <Sm8750DpuOutput.h>
+// Adapted from yzddmr6/onepluspad-2pro-macos eb17a7c0c8.
+// drm_dsc_helper.c copyright 2018 Intel Corp (MIT). dp_panel.c copyright
+// 2012-2021 The Linux Foundation and 2022-2024 Qualcomm Innovation Center, Inc.
+#include "../../common/include/Sm8750DpuOutput.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -33,6 +36,7 @@ constexpr DpDscSinkCaps dpDscSinkCaps(const uint8_t (&dpcd)[16])
 constexpr Sm8750DpuDscConfig dpDscConfig(uint16_t width, uint16_t height, uint32_t pixelKhz, const DpDscSinkCaps &sink)
 {
   using Dsc = Sm8750DpuDscConfig;
+  if (!width || !height || !pixelKhz) return {};
   Dsc c{};
   constexpr uint16_t kHeights[] = {108, 16, 12, 15};
   const uint32_t sliceKhz = sink.sliceKhz < 340000 ? sink.sliceKhz : 340000;

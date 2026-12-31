@@ -1,13 +1,120 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Wifi's interrupt, the portable part (host tests: tests/irq_host.cpp): the root port's MSI receiver, taken as ath12k
-// takes its one MSI vector (wifi7/pci.c, pci.c ath12k_pci_ext_interrupt_handler and ath12k_pci_ext_grp_napi_poll). The first
-// MSI masks the receiver and wakes the ladder's thread; the thread empties the rings and takes the mask off only before it
-// sleeps. An MSI that comes in between latches in the status and fires as the mask goes.
+// The root port receives both endpoint MSI and direct ring writes. Coalesce data
+// until the ladder sleeps, but leave BHI and both MHI event rings deliverable.
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
+#include "WifiPbl.h"
 
 namespace sm8750wifi {
+
+// Serialized with each endpoint transaction. A late interrupt after close must not
+// even read PARF. Arm also checks for a loss between training and GIC attachment.
+struct LinkDownIrq {
+  bool open = false;
+  uint32_t lost = 0, count = 0;
+  uint32_t losses() const { return __atomic_load_n(&count, __ATOMIC_RELAXED); }
+  bool down() const { return __atomic_load_n(&lost, __ATOMIC_ACQUIRE) != 0; }
+  void reset() { __atomic_store_n(&lost, 0u, __ATOMIC_RELEASE); }
+
+  template <class Load>
+  uint32_t readBar(Load load) const { return down() ? ~0u : load(); }
+  template <class Store>
+  void writeBar(Store store) const { if (!down()) store(); }
+
+  template <class Parf>
+  void gate(const Parf &io) const
+  {
+    io.write(kParfIntAllMask, kParfIntMsiLines | (open ? kParfIntAllLinkDown : 0));
+    (void)io.read(kParfIntAllMask);
+  }
+  template <class Parf>
+  void close(const Parf &io)
+  {
+    if (!open) return;
+    open = false;
+    gate(io);
+  }
+  template <class Parf>
+  bool latch(const Parf &io, uint32_t status = kParfIntAllLinkDown)
+  {
+    if (down()) return false;
+    __atomic_store_n(&lost, 1u, __ATOMIC_RELEASE);
+    io.write(kParfSysCtrl, io.read(kParfSysCtrl) | kParfOutboundBlocker);
+    (void)io.read(kParfSysCtrl);
+    __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
+    io.write(kParfIntAllClear, status);
+    close(io);
+    return true;
+  }
+  template <class Parf>
+  bool take(const Parf &io, bool *stray = nullptr)
+  {
+    const uint32_t status = open ? io.read(kParfIntAllStatus) : 0;
+    if (stray) *stray = open && !status;
+    if (status & kParfIntAllLinkDown) return latch(io, status);
+    if (status) {
+      io.write(kParfIntAllClear, status);
+      gate(io);
+    }
+    return false;
+  }
+  template <class Parf>
+  bool arm(const Parf &io)
+  {
+    if (down()) return false;
+    // Training leaves LINK_UP asserted and enabled at reset. Keep any real loss pending.
+    io.write(kParfIntAllMask, kParfIntMsiLines);
+    io.write(kParfIntAllClear, ~(kParfIntMsiLines | kParfIntAllLinkDown));
+    open = true;
+    gate(io);
+    return !take(io);
+  }
+};
+
+// Zero parks the radio until wake. Idle loss starts the delay at detection.
+inline uint32_t scheduleRestart(uint64_t at, unsigned run, unsigned cap, bool &untilWake, uint64_t &until)
+{
+  static const uint32_t kRestartBackoffMs[] = {1000, 5000, 15000, 30000, 60000, 120000};
+  untilWake = run >= cap;
+  const uint32_t delay = untilWake ? 0 : kRestartBackoffMs[run < 6 ? run : 5];
+  until = at + delay;
+  return delay;
+}
+
+// The RC enable bits are a prerequisite, not evidence of the endpoint's width.
+// Reuse the legacy programmer for both layouts. Change only its final enable
+// write, with base data zero (aligned for 16). Never settle on 2/4/8 vectors.
+template <class Read, class Write>
+inline unsigned negotiateMsi(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint32_t receive)
+{
+  if (!(receive & 1u)) {
+    renew(m);
+    m.why = "root port cannot receive vector zero";
+    return 0;
+  }
+  bool requested = false;
+  auto program = [&](uint32_t off, uint32_t value) {
+    const uint32_t ctl = value >> 16;
+    const unsigned mmc = (ctl & kMsiCtlMmcMask) >> 1;
+    if (off == cap && (ctl & kMsiCtlEnable) && (mmc == 4 || mmc == 5) &&
+        (receive & kMsiReceive16) == kMsiReceive16) {
+      requested = true;
+      value |= kMsiCtlMme16 << 16;
+    }
+    wr(off, value);
+  };
+  const bool on = msiEnable(m, rd, program, cap, address, kMsiVectorMhi);
+  if (requested && on && (m.ctl & kMsiCtlMmeMask) == kMsiCtlMme16) return kMsiVectorsWanted;
+  if (requested) msiEnable(m, rd, wr, cap, address, kMsiVectorMhi);
+  if (m.enabled && !(m.ctl & kMsiCtlMmeMask)) return 1;
+  if (m.ctl & (kMsiCtlEnable | kMsiCtlMmeMask)) {
+    wr(cap, rd(cap) & ~(kMsiCtlEnable << 16));
+    m.enabled = false;
+    m.why = "MSI readback mismatch";
+  }
+  return 0;
+}
 
 // `io` is {read(off), write(off, value)} on the root port's DBI space. The owner serializes the calls: the interrupt handler
 // runs on another CPU than the ladder's thread, and no register may be touched once the controller has lost its power.
@@ -17,7 +124,7 @@ struct MsiReceiver {
 
   // `address`: where the endpoint is told to write its MSIs. The receiver keeps such a write from the bus.
   template <class Io>
-  void start(const Io &io, uint64_t address)
+  uint32_t start(const Io &io, uint64_t address)
   {
     io.write(kDbiMsiMask, ~0u);
     io.write(kDbiMsiAddrLo, uint32_t(address));
@@ -27,6 +134,7 @@ struct MsiReceiver {
     io.write(kDbiMsiMask, 0);
     masked = false;
     open = true;
+    return io.read(kDbiMsiEnable);
   }
   template <class Io>
   void stop(const Io &io)
@@ -43,16 +151,18 @@ struct MsiReceiver {
   uint32_t take(const Io &io)
   {
     if (!open) return 0;
-    const uint32_t vectors = io.read(kDbiMsiStatus);
+    const uint32_t vectors = io.read(kDbiMsiStatus) & (masked ? kMsiMaskMhi : ~0u);
     if (!vectors) return 0;
-    masked = true;
-    io.write(kDbiMsiMask, ~0u);
+    if (vectors & ~kMsiMaskMhi) {
+      masked = true;
+      io.write(kDbiMsiMask, ~kMsiMaskMhi);
+    }
     io.write(kDbiMsiStatus, vectors);
     (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
     __atomic_fetch_add(&taken, 1u, __ATOMIC_RELAXED);
-    if (vectors & ((1u << kMsiVectorCe) - 1)) __atomic_fetch_add(&takenMhi, 1u, __ATOMIC_RELAXED);
-    if (vectors & 1u << kMsiVectorCe) __atomic_fetch_add(&takenCe, 1u, __ATOMIC_RELAXED);
-    if (vectors & 1u << kMsiVectorDp) __atomic_fetch_add(&takenDp, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskMhi) __atomic_fetch_add(&takenMhi, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskCe) __atomic_fetch_add(&takenCe, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskDp) __atomic_fetch_add(&takenDp, 1u, __ATOMIC_RELAXED);
     return vectors;
   }
   uint64_t takenCount() const { return __atomic_load_n(&taken, __ATOMIC_RELAXED); }

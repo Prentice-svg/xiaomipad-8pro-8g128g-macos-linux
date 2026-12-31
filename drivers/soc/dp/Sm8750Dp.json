@@ -1,5 +1,5 @@
 {
-  "copyright": "Copyright \u00a9 2026 Leo Zhang; Copyright \u00a9 2022 Qualcomm Innovation Center, Inc.; Copyright \u00a9 2023 Linaro Ltd.; Copyright \u00a9 2017 The Linux Foundation",
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 hvp4cjj6yj; Copyright © 2012-2020 The Linux Foundation; Copyright © 2022 Qualcomm Innovation Center, Inc.; Copyright © 2023 Linaro Ltd.; Copyright © 2017 The Linux Foundation",
   "name": "Sm8750Dp",
   "bundle": "org.piano.driver.Sm8750Dp",
   "version": "1.0.0",

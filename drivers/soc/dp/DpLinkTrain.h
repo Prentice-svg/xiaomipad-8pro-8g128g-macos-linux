@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// D0 single-sink, 8b/10b DisplayPort link training.
+// D0 single-sink, 8b/10b DisplayPort link training and stream arithmetic.
 #pragma once
 #include "DpEdid.h"
 
@@ -15,7 +15,7 @@ struct DpReceiverCaps {
   uint32_t maxRateKhz = 0;
   unsigned maxLanes = 0;
   unsigned crDelayUs = 0, eqDelayUs = 0;
-  bool enhancedFraming = false;
+  bool enhancedFraming = false, downspread = false;
   DpTrainingPattern eqPattern = DpTrainingPattern::Tps2;
   DpDownstreamPort downstream = DpDownstreamPort::None;
   uint8_t downstreamPorts = 0;
@@ -52,6 +52,7 @@ inline bool parseDpReceiverCaps(const uint8_t *dpcd, size_t length, DpReceiverCa
   caps.crDelayUs = caps.revision >= 0x14 || !interval ? 100 : interval * 4000;
   caps.eqDelayUs = interval ? interval * 4000 : 400;
   caps.enhancedFraming = dpcd[2] & 0x80;
+  caps.downspread = dpcd[3] & 1;
   if (caps.revision >= 0x14 && (dpcd[3] & 0x80)) caps.eqPattern = DpTrainingPattern::Tps4;
   else if (caps.revision >= 0x12 && (dpcd[2] & 0x40)) caps.eqPattern = DpTrainingPattern::Tps3;
   if (dpcd[5] & 1) {
@@ -90,6 +91,7 @@ struct DpTrainResult {
   DpLink link;   // last attempted configuration
   unsigned attempts = 0;
   bool enhancedFraming = false;
+  bool downspread = false;
 };
 
 namespace dp_train_detail {
@@ -174,7 +176,10 @@ struct TrainAttempt {
 
   bool setDrive()
   {
-    return io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis);
+    if constexpr (requires { io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis); })
+      return io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis);
+    else
+      return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis);
   }
 
   DpTrainStatus adjustDrive(DpDrive next)
@@ -227,11 +232,10 @@ struct TrainAttempt {
     if (!setDrive()) return DpTrainStatus::PhyError;
     const uint8_t linkConfig[] = {uint8_t(result.link.rateKhz / 27000),
                                   uint8_t(result.link.lanes | (caps.enhancedFraming ? 0x80 : 0))};
-    const uint8_t coding[] = {0, 1};   // the PHY's clock is not spread; 8b/10b coding
-    if (!write(kLinkConfig, linkConfig, sizeof linkConfig) || !write(kDownspreadCtrl, coding, sizeof coding))
-      return DpTrainStatus::AuxError;
-
-    DpTrainStatus status = phase(DpTrainingPattern::Tps1);
+    const uint8_t coding[] = {uint8_t(caps.downspread ? 0x10 : 0), 1}; // 0.5% spread, 8b/10b coding
+    DpTrainStatus status = DpTrainStatus::AuxError;
+    if (write(kLinkConfig, linkConfig, sizeof linkConfig) && write(kDownspreadCtrl, coding, sizeof coding))
+      status = phase(DpTrainingPattern::Tps1);
     if (status == DpTrainStatus::Trained) status = phase(caps.eqPattern);
 
     // A failed AUX transaction may already have reached the sink. Always retire
@@ -243,6 +247,8 @@ struct TrainAttempt {
       result.auxStatus = stopped;
       return DpTrainStatus::AuxError;
     }
+    // A sink that acknowledges cleanup can still train at the next eligible rate.
+    if (status == DpTrainStatus::AuxError && stopped == DpAuxStatus::Ack) return DpTrainStatus::ClockRecoveryFailed;
     return status;
   }
 };
@@ -256,9 +262,9 @@ constexpr DpLink bestDpLink(unsigned pinLanes, const DpReceiverCaps &caps)
 // As i915 and amdgpu do, the slowest rate that carries the mode comes first: it has the most margin and needs the least power.
 // Then the faster ones, then the ones that carry less, the fastest first; fewer lanes last.
 template <typename Io>
-DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps, uint32_t pixelKhz, bool dsc = false)
+DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps, uint32_t pixelKhz, DpDscLine dsc = {})
 {
-  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {}, .enhancedFraming = caps.enhancedFraming};
+  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {}, .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
   constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
   constexpr unsigned count = sizeof rates / sizeof *rates;
   static_assert(rates[count - 1] == kSm8750DpMaxRateKhz);
@@ -268,7 +274,8 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
     while (enough < count && !dpCarries({rates[enough], lanes}, pixelKhz, dsc)) ++enough;
     for (unsigned i = 0; i < count; ++i) {
       const uint32_t rate = rates[enough + i < count ? enough + i : count - 1 - i];
-      if (rate > best.rateKhz) continue;
+      // A compressed stream cannot fall back to a smaller payload.
+      if (rate > best.rateKhz || (dsc.slices && !dpCarries({rate, lanes}, pixelKhz, dsc))) continue;
       result.link = {rate, lanes};
       ++result.attempts;
       result.status = TrainAttempt<Io>{io, result, caps}.run();
@@ -296,6 +303,53 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t pixelKhz = UINT32_
     return result;
   }
   return dp_train_detail::trainWithCaps(io, pinLanes, caps, pixelKhz);
+}
+
+struct DpMsaTu {
+  uint16_t hTotal = 0, hStart = 0, hActive = 0, hBlank = 0, hSyncWidth = 0;
+  uint16_t vTotal = 0, vStart = 0, vActive = 0, vBlank = 0, vSyncWidth = 0;
+  bool hSyncPositive = false, vSyncPositive = false;
+  uint8_t misc0 = 0, misc1 = 0;
+  uint32_t mvid = 0, nvid = 0;
+  uint8_t tuSize = 0, validSymbols = 0;
+  // Exact average per lane = validSymbolsFloor + numerator / denominator.
+  uint8_t validSymbolsFloor = 0;
+  uint32_t validSymbolsNumerator = 0, validSymbolsDenominator = 0;
+};
+
+// Progressive RGB 8 bpc SST, asynchronous stream clock. The exact TU ratio
+// lets a later controller adapter choose a fractional stuffing schedule.
+constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out)
+{
+  out = {};
+  if (!dpStreamFits(mode, link)) return false;
+
+  const uint64_t mvid = (uint64_t(mode.pixelKhz) * kDpNvid + link.rateKhz / 2) / link.rateKhz;
+  const uint64_t tuNumerator = uint64_t(mode.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize;
+  const uint32_t tuDenominator = dpLinkPayloadKbps(link);
+  const uint64_t validSymbols = (tuNumerator + tuDenominator - 1) / tuDenominator;
+
+  out.hTotal = uint16_t(mode.hActive + mode.hBlank);
+  out.vTotal = uint16_t(mode.vActive + mode.vBlank);
+  out.hStart = uint16_t(mode.hBlank - mode.hSyncOffset);
+  out.vStart = uint16_t(mode.vBlank - mode.vSyncOffset);
+  out.hActive = mode.hActive;
+  out.vActive = mode.vActive;
+  out.hBlank = mode.hBlank;
+  out.vBlank = mode.vBlank;
+  out.hSyncWidth = mode.hSyncWidth;
+  out.vSyncWidth = mode.vSyncWidth;
+  out.hSyncPositive = mode.hSyncPositive;
+  out.vSyncPositive = mode.vSyncPositive;
+  out.misc0 = 0x20;  // 8 bpc, RGB, asynchronous clock
+  out.mvid = uint32_t(mvid);
+  out.nvid = kDpNvid;
+  out.tuSize = kDpTuSize;
+  out.validSymbols = uint8_t(validSymbols);
+  out.validSymbolsFloor = uint8_t(tuNumerator / tuDenominator);
+  out.validSymbolsNumerator = uint32_t(tuNumerator % tuDenominator);
+  out.validSymbolsDenominator = tuDenominator;
+  return true;
 }
 
 } // namespace sm8750dp

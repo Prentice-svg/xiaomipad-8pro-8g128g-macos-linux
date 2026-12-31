@@ -541,8 +541,6 @@ extern "C" void adreno830_board_hang_snapshot(const A830HangSnapshot *s)
 // ops->lock/unlock, after/before its SCM mutex) and once around the ZAP's PAS 13 sequence (init_image .. auth_and_reset).
 extern "C" volatile uint32_t sm8750_scm_owner;
 volatile uint32_t sm8750_scm_owner = 0;
-extern "C" volatile uint32_t sm8750_aoss_qmp_owner;
-volatile uint32_t sm8750_aoss_qmp_owner = 0;
 namespace {
 SM8750_SCM_KERNEL_LOCK(gScmLock, Sm8750ScmTagA830, "Sm8750Gpu");
 }  // namespace
@@ -591,8 +589,8 @@ __attribute__((format(printf, 1, 2))) void gpuLine(const char *format, ...)
 extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
-  // 1 s quiet window enters slumber promptly on 8 GiB portable hardware (overridable via sm8750-gpu-idle-ms).
-  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 1000);
+  // 4 s quiet window avoids slumber/wake churn between interactive taps while still slumbering before idle_power's 5 s settle (A830Idle.h).
+  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 4000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
   gpuLine("idle: slumber after %u ms", config->idleMs);
 }
@@ -1736,7 +1734,7 @@ static IOReturn waitFrame(GpuFrame *frame, GpuFrameWake *wake)
   }
   frame->fence = run.seq;
   frame->done = run.done;
-  if (status == kIOReturnSuccess && frame->wanted && run.done)
+  if (status == kIOReturnSuccess && run.done)
     adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
 }

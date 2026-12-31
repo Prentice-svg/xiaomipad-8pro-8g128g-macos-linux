@@ -7,6 +7,26 @@ the copy engine / host transport / passive scan, association (STA), and the full
 root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
 802.1X Enterprise (`org.piano.driver.Sm8750Wifi.8021x`). Each level includes the ones below it and nothing runs without `sm8750-wifi`.
 
+PCIe0's separate global IRQ (GIC SPI 140) protects BAR0 from level 4 onward. A link loss enables the PARF
+outbound blocker, stops BAR0 and endpoint configuration accesses and wakes the ladder for a cold restart.
+The cached PCIe report includes the cumulative `link_down` count. Link-loss recovery has host-model coverage only.
+
+Level 8 has three experimental, independent idle requests. Each defaults to 0. Set 1 to request it, or 0 to withdraw it.
+The sysctls report requests. Only the worker applies them, with a live interrupt line and system sleep power-off enabled.
+
+| Policy | Boot argument | Writable sysctl | Eligibility |
+| --- | --- | --- | --- |
+| Pure ASPM L1 | `sm8750-wifi-aspm` | `machdep.sm8750_wifi_aspm` | Multi-MSI, readable capability lists and compatible exit latencies |
+| MHI M2 | `sm8750-wifi-mhipm` | `machdep.sm8750_wifi_mhipm` | Multi-MSI and a valid level 4 DEV_WAKE vote |
+| WMI IMPS | `sm8750-wifi-imps` | `machdep.sm8750_wifi_imps` | Between joins with a valid level 4 DEV_WAKE vote, no AWDL, scan or traffic and credits for exit |
+
+Test in that order. Read `machdep.sm8750_wifi_pcie_pm` for the cached last L1 setting and cumulative M2 requests and
+IMPS entry commands. These three fields are always present and use cached values only. With ASPM off, the existing
+link and L1SS telemetry probe is unchanged. Only an enable request reads endpoint Device Capabilities.
+IMPS keeps DEV_WAKE held through exit even with M2 disabled. Setting `sm8750-wifi-wake=0` prevents both IMPS
+and M2 requests from taking effect. These policies have host coverage only.
+Adapted from yzddmr6/onepluspad-2pro-macos PR #1164 at `b426ffda6bc8c50d0e9576190745d258f6f4f310`.
+
 - `sm8750-wifi=1`: GCC (the PCIe0 and PHY power domains, resets, branch clocks and votes), TCSR, TLMM (WLAN_EN, SW_CTRL, PERST#,
   CLKREQ#, WAKE#), the controller (PARF, DBI, iATU) and the PHY (PCS) only when powered and clocked, the SMMU entries of streams
   0x1400/0x1401, the supplies' RPMh resources in the AOP command database. Every MMIO access is a load.
@@ -120,5 +140,7 @@ On piano the six WCN7860 files come from owner-side read-only collection of `mod
 Collection uses the hardware region in `androidboot.hwc`. CN requires `image/peach/bd_p81.elf` and an explicit non-CN region requires `image/peach/bd_p81gl.elf`. Only an absent or unknown region allows trying Global if the CN file is missing. Both map to `WCN7860/bdwlan.elf`. For files differing from their original pins, the kext checks the length and SHA-256 against `EFI/DARWIN/firmware/current/COMPLETE`. Global selection has synthetic host coverage only.
 
 On BOE `OS4.0.6.0.XPYCN` the RAM installer brought up WCN7860 hw2.0 at PCIe Gen 3 ×2 and found more than 20 access points. This scan did not test release downloads. The keyless macOS desktop separately reported a 2402 Mbps `en0` link at −25 dBm.
+
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
 
 Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-host`, `wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

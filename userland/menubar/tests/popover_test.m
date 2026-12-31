@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "StatusPopoverView.h"
+#import "../../osk/OskMessages.h"
 #import "PowerTelemetry.h"
 #import "MenuBarRenderer.h"
 #include <assert.h>
@@ -9,9 +10,11 @@
 @property (nonatomic) unsigned calls, limit;
 @property (nonatomic) BOOL manual;
 @property (nonatomic) double interval;
+@property (nonatomic, copy) NSString *command;
 @end
 
 @implementation ChargeRecorder
+- (void)popoverRequestKeyboard:(NSString *)command { self.command = command; self.calls++; }
 - (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs {
     _interval = prefs.refreshIntervalSec;
 }
@@ -391,6 +394,39 @@ int main(void) {
         NSView *root = controller.view;
         NSSegmentedControl *tabs = [controller valueForKey:@"tabControl"];
         NSScrollView *scroll = [controller valueForKey:@"scroll"];
+        ChargeRecorder *keyboard = [ChargeRecorder new];
+        controller.delegate = (id)keyboard;
+        NSButton *toggle = [controller valueForKey:@"keyboardButton"];
+        NSTextField *fingerprint = [controller valueForKey:@"fingerprint"];
+        NSView *hardware = [controller valueForKey:@"hwCard"];
+        assert(fingerprint.superview.superview == hardware && !fingerprint.superview.hidden);
+        assert([fingerprint.stringValue isEqual:@"--"]);
+        NSButton *automatic = [controller valueForKey:@"automaticKeyboard"];
+        assert(!toggle.enabled && !automatic.enabled);
+        [controller updateKeyboard:(KeyboardState){true, false, false, false}];
+        assert([toggle.title isEqual:NSLocalizedString(@"osk.show", nil)]);
+        [toggle performClick:nil];
+        assert([keyboard.command isEqual:OSK_SHOW]);
+        assert(!toggle.enabled && !automatic.enabled);
+        [controller updateKeyboard:(KeyboardState){true, false, false, false}];
+        [toggle performClick:nil];
+        assert(keyboard.calls == 1 && !toggle.enabled);
+        [controller updateKeyboard:(KeyboardState){true, true, false, false}];
+        assert(toggle.enabled && automatic.enabled);
+        [automatic performClick:nil];
+        assert([keyboard.command isEqual:OSK_AUTO]);
+        [controller updateKeyboard:(KeyboardState){true, true, true, false}];
+        assert([toggle.title isEqual:NSLocalizedString(@"osk.hide", nil)]);
+        [toggle performClick:nil];
+        assert([keyboard.command isEqual:OSK_HIDE]);
+        [toggle performClick:nil];
+        assert(keyboard.calls == 3 && !toggle.enabled);
+        [controller updateKeyboard:(KeyboardState){true, false, true, false}];
+        [automatic performClick:nil];
+        assert([keyboard.command isEqual:OSK_MANUAL]);
+        [controller updateKeyboard:(KeyboardState){true, true, true, true}];
+        assert(!toggle.enabled && !automatic.enabled);
+        controller.delegate = nil;
         NSSize overview = controller.preferredContentSize;
         assert(overview.width == 356 && overview.height >= 440 && overview.height <= 520);
         assert(controller.selectedTab == PianoPopoverTabOverview && tabs.segmentCount == 3);
@@ -400,6 +436,8 @@ int main(void) {
             tabs.selectedSegment = i;
             assert([tabs sendAction:tabs.action to:tabs.target]);
             assert(controller.selectedTab == i && !tabs.hidden);
+            assert(toggle.superview.hidden == (i != 0));
+            assert(hardware.hidden == (i != PianoPopoverTabHardware));
             NSSize size = controller.preferredContentSize;
             assert(size.width == 356 && size.height <= 520 && NSEqualSizes(root.frame.size, size));
             for (NSInteger j = 0; j < 3; j++) {
@@ -451,6 +489,9 @@ int main(void) {
                 thermalState:NSProcessInfoThermalStateNominal];
             assert([[controller valueForKeyPath:@"memPressureDot.dotColor"] isEqual:colors[i]]);
             assert([[controller valueForKeyPath:@"memPressureLabel.textColor"] isEqual:colors[i]]);
+            assert(NSMaxY(fingerprint.superview.frame) == NSMinY(reset.superview.frame));
+            NSView *lastRow = reset.hidden ? fingerprint.superview : reset.superview;
+            assert(NSHeight(hardware.frame) == NSMaxY(lastRow.frame) + 6);
             assert(reset.hidden == (i != 1) && reset.superview.hidden == reset.hidden);
             assert(controller.preferredContentSize.height == hardwareHeight + (i == 1 ? 14 : 0));
             if (i == 1) {
@@ -583,7 +624,8 @@ int main(void) {
         prefs.showPanelBootSwitch = YES;
         [controller setPrefs:prefs];
         [controller updateBootMailbox:@{@"pending-next": @"fastboot"}];
-        assert(controller.preferredContentSize.height <= 520 && !pending.hidden);
+        // The keyboard row adds one section gap to the full dashboard.
+        assert(controller.preferredContentSize.height <= 520 + NSHeight(toggle.superview.frame) + 6 && !pending.hidden);
         assert(NSHeight(scroll.documentView.frame) <= NSHeight(scroll.frame));
         [controller updateBootMailbox:@{}];
         [restore performClick:nil];

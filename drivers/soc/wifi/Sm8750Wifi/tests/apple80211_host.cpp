@@ -6,7 +6,8 @@
 // request, the scan list's address parse and the rebuilt elements, the log's one-line-per-kind table, and which callers may
 // open the client and set.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
-#include "WifiApple80211.h"
+#define SM8750_WIFI_POLL_HOST
+#include "Sm8750Wifi80211.h"
 #include "WifiHtVht.h"
 #include "Sm8750WifiUcTransport.h"
 #include "WifiUserControl.h"
@@ -74,14 +75,14 @@ struct Rig {
   std::vector<uint8_t> scratch = std::vector<uint8_t>(kScratchBytes);
   Req rq{};
   const struct sm8750_wifi_reg_channels *reg = nullptr;
-  Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true)
+  Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true, uint64_t readerId = 0)
   {
     std::memset(&rq, 0, sizeof rq);
     std::strcpy(rq.name, "en2");
     rq.type = type;
     rq.length = length;
     rq.data = buffer ? User::kBase : 0;
-    return handle(st, kId, set, rq, io, scratch.data(), reg);
+    return handle(st, kId, set, rq, io, scratch.data(), reg, readerId);
   }
   uint32_t u32(uint32_t at) const
   {
@@ -210,8 +211,74 @@ static void testLinkQuality()
   CHECK(linkQuality(true, -83) == kLqmMinimallyViable && linkQuality(true, -100) == kLqmMinimallyViable);
 }
 
+static void testAssociationPoll()
+{
+  State state{};
+  state.power = state.association.associated = state.association.authorized = true;
+  ScanEnds scans{};
+  scans.listKnown = true;
+  AssociationPoll poll;
+  auto tick = [&] { return poll.next(state, scans, true, true); };
+  auto quiet = [&] {
+    for (unsigned i = 0; i < 4; ++i) CHECK(tick() == 250);
+    CHECK(tick() == 2000 && tick() == 2000);
+    poll.deadline = 3000;
+  };
+  const Association stable = state.association;
+  CHECK(!AssociationPoll::changed(stable, stable));
+  auto transition = [&](Association next) {
+    quiet();
+    CHECK(AssociationPoll::changed(stable, next));
+    CHECK(poll.activity(1250));   // pull the pending slow call forward
+    CHECK(!poll.activity(1400));  // no postponement by a second event
+  };
+  Association next = stable;
+  next.authorized = false;
+  transition(next);
+  next = stable;
+  next.associated = false;
+  transition(next);
+  next = stable;
+  ++next.bssid[5];
+  transition(next);
+  next = stable;
+  ++next.generation;
+  transition(next);
+  next = stable;
+  ++next.channel;
+  transition(next);
+  quiet();
+  CHECK(!poll.activity(3001));   // already due, still reset the next interval
+  quiet();
+  CHECK(poll.activity(1250));    // traffic or power callback
+  for (unsigned i = 0; i < 8; ++i) {
+    CHECK(tick() == 250);
+    CHECK(!poll.activity(1250));
+  }
+  quiet();
+  state.power = false;
+  CHECK(tick() == 250);
+  state.power = true;
+  state.association.authorized = false;
+  for (unsigned i = 0; i < 8; ++i) CHECK(tick() == 250);
+  state.association = stable;
+  quiet();
+  ++scans.radioAsked;
+  CHECK(tick() == 250);
+  ++scans.radioDone;
+  quiet();
+  state.scanReaders[0].cursor = 1;
+  CHECK(tick() == 250);
+  state.scanReaders[0].cursor = 0;
+  quiet();
+  CHECK(poll.next(state, scans, false, true) == 250);
+  quiet();
+  CHECK(poll.next(state, scans, true, false) == 250);
+}
+
 int main()
 {
+  testAssociationPoll();
   testCallers();
   testLinkQuality();
   // Replay validated SET19 -> production boot guard -> owner -> coherent GET
@@ -1175,7 +1242,7 @@ int main()
     CHECK(got.elements[0] == 0 && got.elements[6] == 1 && got.elements[16] == 3 && got.elements[17] == 1 && got.elements[18] == 6);
     CHECK(got.elementsLength == 6 + 10 + 3 + 6);
     a = r.ask(false, kScanResult, kScanResultBytes27);
-    CHECK(a.error == kErrEndOfResults && r.st.cursor == 0 && r.st.listEnds == 1);
+    CHECK(a.error == kErrEndOfResults && !hasActiveScanReader(r.st) && r.st.listEnds == 1);
     // and again from the first
     a = r.ask(false, kScanResult, kScanResultBytes27);
     std::memcpy(&got, r.at(0), sizeof got);
@@ -1193,6 +1260,101 @@ int main()
     // an empty list: the end at once
     Rig e2;
     CHECK(e2.ask(true, kScanReq, 0x80).error == 0 && e2.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+
+    // ---- concurrent scan readers: independent per-thread cursors, deferred refresh, stale sweep, LRU eviction
+    {
+      Rig c;
+      c.st.scan.bss[0] = network(1, "net-1", 5180, -45, true);
+      c.st.scan.bss[1] = network(2, "net-2", 5200, -55, true);
+      c.st.scan.bss[2] = network(3, "net-3", 2412, -65, false);
+      c.st.scan.count = 3;
+      constexpr uint64_t kReaderA = 0x1001, kReaderB = 0x2002;
+      auto readBssidTail = [&](uint64_t reader, uint8_t &tail) -> int {
+        Answer res = c.ask(false, kScanResult, kScanResultBytes27, true, reader);
+        if (res.error) return res.error;
+        ScanResult sr;
+        std::memcpy(&sr, c.at(0), sizeof sr);
+        tail = sr.bssid[5];
+        return 0;
+      };
+      // 1. Reader A drains record 0; Reader B issues live SET SCAN_REQ mid-drain.
+      //    Reader A must continue at record 1 (no duplicate 0 -> -3902) and refresh must defer until A finishes.
+      uint8_t b = 0;
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      CHECK(hasActiveScanReader(c.st) && hasOtherActiveScanReader(c.st, kReaderB) && !hasOtherActiveScanReader(c.st, kReaderA));
+      CHECK(c.ask(true, kScanReq, 0x80, true, kReaderB).error == 0);
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 2);
+      // 2. Reader B starts draining concurrently with Reader A (wake kScanEndNow scenario):
+      //    neither steals entries from the other and A's list end does not rewind B.
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 3);
+      CHECK(readBssidTail(kReaderA, b) == kErrEndOfResults);
+      CHECK(hasActiveScanReader(c.st) && !hasOtherActiveScanReader(c.st, kReaderB));
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 2);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 3);
+      CHECK(readBssidTail(kReaderB, b) == kErrEndOfResults);
+      CHECK(!hasActiveScanReader(c.st));
+
+      // 3. Abandoned reader recovery via 2-tick mark-and-sweep without blocking refreshes forever.
+      ScanEnds ends;
+      CHECK(!scanListChanged(ends, UINT32_MAX));
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      CHECK(scanListChanged(ends, 0) && !ends.refreshBeforeRead(c.st));
+      sweepStaleScanReaders(c.st);   // tick 1: marks both stale
+      CHECK(hasActiveScanReader(c.st) && !ends.refreshBeforeRead(c.st));
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 2);   // A makes progress: clears A's stale bit
+      sweepStaleScanReaders(c.st);   // tick 2: B reaped (abandoned), A kept (marked stale)
+      CHECK(hasActiveScanReader(c.st) && !hasOtherActiveScanReader(c.st, kReaderA));
+      sweepStaleScanReaders(c.st);   // tick 3: A also reaped after staying idle
+      CHECK(!hasActiveScanReader(c.st) && ends.refreshBeforeRead(c.st));
+
+      // Replace the snapshot after generation wrap. Both readers restart at its first entry.
+      ends.pendingList = false;
+      c.st.scan.bss[0] = network(4, "new", 5180, -45, true);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 4);
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 4);
+      CHECK(c.ask(true, kScanCacheClear, 0, false).error == 0 && !hasActiveScanReader(c.st));
+      c.st.cacheCleared = false;
+      c.st.scan.count = 3;
+      c.st.scan.bss[0] = network(1, "net-1", 5180, -45, true);
+
+      // Fill every slot across sequence wrap. Touch the first reader so the second is evicted.
+      c.st.scanReaderOrder = UINT32_MAX - 3;
+      for (uint64_t id = 1; id <= kScanReadersMax; ++id)
+        CHECK(readBssidTail(id, b) == 0 && b == 1);
+      CHECK(readBssidTail(1, b) == 0 && b == 2);
+      CHECK(readBssidTail(kScanReadersMax + 1, b) == 0 && b == 1);
+      CHECK(!findScanReader(c.st, 2));
+      CHECK(readBssidTail(1, b) == 0 && b == 3);
+      CHECK(readBssidTail(2, b) == 0 && b == 1);
+      CHECK(c.ask(true, kScanCacheClear, 0, false).error == 0 && !hasActiveScanReader(c.st));
+      c.st.cacheCleared = false;
+      c.st.scan.count = 3;
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      c.put32(0, 1); c.put32(4, 0); c.put32(8, 1);   // DISASSOCIATE with flush=1
+      CHECK(c.ask(true, kDisassociate, 12, true, kReaderB).error == 0 && !hasActiveScanReader(c.st));
+
+      // 5. copyOut fault on record 0 leaks no active reader slot.
+      c.st.cacheCleared = false;
+      c.st.scan.count = 3;
+      Req bad = {};
+      std::strcpy(bad.name, "en2");
+      bad.type = kScanResult;
+      bad.length = kScanResultBytes27;
+      bad.data = 0x1000;   // outside User::kBase -> copyOut EFAULT
+      CHECK(handle(c.st, kId, false, bad, c.io, c.scratch.data(), c.reg, kReaderA).error == kErrFault);
+      CHECK(!hasActiveScanReader(c.st));
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      // Only A reads while off. B must restart even if power returns before the two-tick sweep.
+      observeAssociation(c.st, {}, false, true);
+      CHECK(c.ask(false, kScanResult, kScanResultBytes27, true, kReaderA).error == kErrPowerOff);
+      CHECK(!hasActiveScanReader(c.st));
+      observeAssociation(c.st, {}, true, true);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      CHECK(c.ask(true, kScanCacheClear, 0, false).error == 0);
+    }
   }
 
   // ---- the registry's address form; what is not a whole address is refused
@@ -1257,7 +1419,8 @@ int main()
         r.ask(false, t, 64);
         r.ask(true, t, 64);
       }
-    CHECK(r.st.cursor <= r.st.scan.count && r.st.scan.count <= 1);   // (SCANCACHE_CLEAR among the requests empties it)
+    for (const auto &reader : r.st.scanReaders) CHECK(reader.cursor <= r.st.scan.count);
+    CHECK(r.st.scan.count <= 1);   // (SCANCACHE_CLEAR among the requests empties it)
     // the largest zero answer is clipped at 64 KiB however long a request says it is
     Rig big;
     big.user.mem.resize(80 * 1024, 0xa5);

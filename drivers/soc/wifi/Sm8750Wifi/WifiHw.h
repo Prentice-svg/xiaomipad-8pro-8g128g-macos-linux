@@ -46,6 +46,8 @@ constexpr uint64_t kParf = 0x01c00000, kParfBytes = 0x3000;
 constexpr uint64_t kDbi = 0x40000000, kDbiBytes = 0x1000;
 constexpr uint64_t kAtu = 0x40001000, kAtuBytes = 0x1000;
 constexpr uint64_t kConfig = 0x40100000;   // never read by level 1 (an access through an iATU nobody programmed can abort)
+// DT pcie0 "mhi" register block (linux-sm8750@e87020348141 arch/arm64/boot/dts/qcom/sm8750.dtsi:6658).
+constexpr uint64_t kPcieMhi = kParf + kParfBytes, kPcieMhiBytes = 0x1000;
 constexpr uint64_t kMem32 = 0x40300000, kMem32Bytes = 0x3d00000;
 constexpr uint16_t kEndpointVendor = 0x17cb, kEndpointDevice = 0x110e;
 // PARF (PCI): system control, PM control, PHY control (bit 0 test power-down), LTSSM (bit 8 enable, state 5:0), interrupt status
@@ -127,12 +129,23 @@ constexpr uint16_t kStreamRoot = 0x1400, kStreamEndpoint = 0x1401;
 // address given at +0x820 ends in it, never on the bus; the data is the vector, whose bit latches in the status (write-one-to-
 // clear) and holds the line up while it is enabled and not masked. Vectors 0-31 are the DT's "msi0" line, GIC SPI 141.
 constexpr uint32_t kDbiMsiAddrLo = 0x820, kDbiMsiAddrHi = 0x824, kDbiMsiEnable = 0x828, kDbiMsiMask = 0x82c, kDbiMsiStatus = 0x830;
+// Piano live pcie@1c00000: global and msi0 are separate level-high SPIs.
+// PARF layout: yzddmr6/onepluspad-2pro-macos #1163, 19c41927c3ac503dacbd217dce0eb8f03e6cb3bd.
+constexpr uint32_t kGlobalSpi = 140, kParfIntAllLinkDown = 1u << 1;
+constexpr uint32_t kParfOutboundBlocker = 1u << 26;
+constexpr uint32_t kParfBlockWrBase = 0x360, kParfBlockRdBase = 0x370, kParfEcamBase = 0x380;
+constexpr uint32_t kParfLtssmSwClearFlush = 1u << 10, kParfLtssmFlushMode = 1u << 11;
+constexpr uint32_t kParfStatusFlushCompleted = 1u << 8;
 constexpr uint32_t kMsiSpi = 141;
 // The wrapper's gate in front of the eight lines: these bits of PARF_INT_ALL_MASK let them through (pcie-qcom.c
 // PARF_INT_MSI_DEV_0_7; the register is non-sticky, so it is written after each reset of the controller).
 constexpr uint32_t kParfIntMsiLines = 0xffu << 23;
 // The vectors, at ath12k's bases (wifi7/pci.c): MHI's from 0 (BHI, then its two event rings), the copy engine, the data path.
 constexpr uint32_t kMsiVectorMhi = 0, kMsiVectorCe = 3, kMsiVectorDp = 8;
+constexpr uint32_t kMsiVectorsWanted = 16, kMsiReceive16 = (1u << kMsiVectorsWanted) - 1;
+constexpr uint32_t kMsiMaskMhi = (1u << kMsiVectorCe) - 1;
+constexpr uint32_t kMsiMaskCe = ((1u << kMsiVectorDp) - 1) & ~kMsiMaskMhi;
+constexpr uint32_t kMsiMaskDp = kMsiReceive16 & ~(kMsiMaskMhi | kMsiMaskCe);
 
 // ---- the WCN7860 PMU's supplies and the PHY's (DT), as RPMh VRM resources (cmd-db name) and the PMIC peripheral behind them ----
 // The PMIC is pmic-id letter - 'a' = SPMI SID (b 1, d 3, f 5, g 6, i 8; PAGANI's PPIDs agree). SMPS n is peripheral page
@@ -334,6 +347,7 @@ constexpr uint32_t kIoWindowClosed = 0x000000f0u, kPrefWindowClosed = 0x0000fff0
 // The MSI capability (PCI): message control in the upper half of +0 (bit 0 enable, 3:1 vectors capable, 6:4 vectors enabled, 7
 // 64-bit addresses, 8 per-vector masking), the address at +4 (+8 the high half when 64-bit), the data at +8 or +0xc, the mask at
 // +0xc or +0x10. Command bit 10 disables INTx, as the host does when it enables MSI.
+constexpr uint32_t kMsiCtlMmcMask = 7u << 1, kMsiCtlMme16 = 4u << 4;
 constexpr uint32_t kMsiCtlEnable = 1u << 0, kMsiCtlMmeMask = 7u << 4, kMsiCtl64 = 1u << 7, kMsiCtlMask = 1u << 8;
 constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // The DesignWare controller's RAS DES event counters (a vendor-specific extended capability, ID 0x000b, whose header at +4 says
@@ -342,6 +356,18 @@ constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // Group 7 counts TLPs by kind, group 3 errors. Level 4 enables the ones below on both ends of the link before the doorbell and
 // logs how far each moved: whether the chip asked for the image at all, and what the root port answered.
 constexpr uint32_t kExtCapVendor = 0x000b, kRasDesVsecId = 2, kRasDesVsecRev = 4, kRasDesCtrl = 0x08, kRasDesData = 0x0c;
+// PCI Express Capability version and Device Capabilities 2 / Control 2 (linux-sm8750@e87020348141 pci_regs.h:484,665,679).
+constexpr uint32_t kExpFlagsVersMask = 0x000fu, kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28;
+// L1 PM Substates Extended Capability (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:754,1132,1141,1151).
+constexpr uint32_t kExtCapL1ss = 0x001eu, kL1ssCap = 0x04, kL1ssCtl1 = 0x08, kL1ssCtl2 = 0x0c;
+// Root port DBI resource size is 0xf1d before ELBI at offset 0xf20 (linux-sm8750@e87020348141 sm8750.dtsi:6654-6655);
+// endpoint configuration space exposes 4 KiB (pci_regs.h:30). TTL matches PCI_FIND_NEXT_EXT_CAP (drivers/pci/pci.h:208).
+constexpr uint32_t kDbiExtCapLimit = 0xf1du, kCfgExtCapLimit = 0x1000u,
+                   kExtCapMaxSteps = (kCfgExtCapLimit - kExtCapStart) / 8u;
+// SM8750 PCIe0 hardware link-state and L1-substate transition counters in the mhi block
+// (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:103-107, 1987-2009).
+constexpr uint32_t kParfDebugCntL2 = 0xc04, kParfDebugCntL1 = 0xc0c, kParfDebugCntL0s = 0xc10,
+                   kParfDebugCntL1SubL1 = 0xc84, kParfDebugCntL1SubL2 = 0xc88;
 constexpr uint32_t kRasDesEnableOn = 3u << 2, kRasDesStatus = 1u << 7;
 struct RasEvent { const char *name; uint8_t group, event; };
 constexpr RasEvent kRasEvents[] = {

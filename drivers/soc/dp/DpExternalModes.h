@@ -1,10 +1,9 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The timings a display is offered with. No allocation or I/O.
+// D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
 #pragma once
-#include <Sm8750DpuOutput.h>
-#include "DpDsc.h"
 #include "DpLinkTrain.h"
+#include "DpDsc.h"
 
 namespace sm8750dp {
 
@@ -19,15 +18,16 @@ struct DpExternalAxis {
 struct DpExternalTiming {
   DpExternalAxis horizontal, vertical;
   uint32_t pixelHz, refresh16_16;
-  bool dsc = false;   // compressed
+  bool dsc = false;
   constexpr bool operator==(const DpExternalTiming &) const = default;
 };
 
 struct DpExternalModes {
   static constexpr size_t kMaxModes = 16;
   static constexpr uint32_t kFirstTimingId = 1000;
-  size_t count = 0, preferred = 0;
+  size_t count = 0;
   DpExternalTiming modes[kMaxModes]{};
+  DpLink dscBudget{};
 
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
@@ -41,23 +41,11 @@ constexpr Sm8750DpuTiming dpuTiming(const DpExternalTiming &t)
           t.pixelHz / 1000, !h.positiveSync, !v.positiveSync};
 }
 
-// Desktop policy: no larger than the display, at least 50 Hz, then area and refresh. Keep the first descriptor on an exact tie.
-constexpr bool dpPreferTiming(const DpExternalTiming &a, bool aPreferred, const DpExternalTiming &b, bool bPreferred, uint32_t native)
-{
-  auto smooth = [](const DpExternalTiming &t) { return t.refresh16_16 >= (50u << 16); };
-  auto area = [](const DpExternalTiming &t) { return uint32_t(t.horizontal.active) * t.vertical.active; };
-  if ((area(a) > native) != (area(b) > native)) return area(b) > native;
-  if (smooth(a) != smooth(b)) return smooth(a);
-  if (area(a) != area(b)) return area(a) > area(b);
-  if (a.refresh16_16 != b.refresh16_16) return a.refresh16_16 > b.refresh16_16;
-  return aPreferred && !bPreferred;
-}
-
 // Whether a mode goes over the link and through the DPU, compressed or as it is.
-constexpr bool dpCarried(const EdidMode &mode, DpLink link, bool dsc, DpExternalTiming &timing)
+constexpr bool dpCarried(const EdidMode &mode, DpLink link, unsigned slices, DpExternalTiming &timing)
 {
   const DpTiming &t = mode.timing;
-  if (!mode.rgb || !dpStreamFits(t, link, dsc) || t.pixelKhz / 2 > kDpMaxPixelKhz) return false;
+  if (!mode.rgb || !dpStreamFits(t, link, slices) || t.pixelKhz / 2 > kDpMaxPixelKhz) return false;
   const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
   const uint32_t pixelHz = t.pixelKhz * 1000;
   const uint32_t framePixels = uint32_t(hTotal) * vTotal;
@@ -66,18 +54,18 @@ constexpr bool dpCarried(const EdidMode &mode, DpLink link, bool dsc, DpExternal
   timing = {
     {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
     {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-    pixelHz, uint32_t(refresh), dsc,
+    pixelHz, uint32_t(refresh), slices != 0,
   };
-  return sm8750DpuMixers(dpuTiming(timing), dsc);
+  return sm8750DpuMixers(dpuTiming(timing), slices != 0);
 }
 
 // Whether only compression brings a mode within the link.
-constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link, DpExternalTiming &timing)
+constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link)
 {
-  return !dpStreamFits(mode.timing, link) && dpCarried(mode, link, true, timing);
+  return mode.rgb && !dpStreamFits(mode.timing, link);
 }
 
-// Keep detailed timings before VICs, in EDID
+// Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
 {
@@ -85,85 +73,38 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
-  // The largest detailed timing is the display's own size. It may take a larger CTA mode, which it scales down.
-  uint32_t native = 0;
-  for (size_t i = 0; i < edid.modeCount; ++i) {
-    const DpTiming &t = edid.modes[i].timing;
-    const uint32_t area = uint32_t(t.hActive) * t.vActive;
-    if (!edid.modes[i].vic && area > native) native = area;
-  }
-
-  bool marked = false;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
       DpExternalTiming timing;
-      if (unsigned(mode.vic != 0) != source || !dpCarried(mode, link, false, timing)) continue;
+      if (unsigned(mode.vic != 0) != source || !dpCarried(mode, link, 0, timing)) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
-      // A better descriptor may repeat an earlier timing or arrive after the table filled.
-      const bool prefer = !table.count || dpPreferTiming(timing, mode.preferred, table.modes[table.preferred], marked, native);
-      if (index == table.count) {
-        if (table.count < DpExternalModes::kMaxModes) ++table.count;
-        else if (prefer) --index;
-        else continue;
-        table.modes[index] = timing;
-      }
-      if (prefer) {
-        table.preferred = index;
-        marked = mode.preferred;
-      }
+      if (index != table.count) continue;
+      table.modes[table.count++] = timing;
+      if (table.count == DpExternalModes::kMaxModes) return table;
     }
   }
   return table;
 }
 
 // The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
-// If the monitor's native detailed resolution wasn't reached by any uncompressed mode (for example a 2-lane dock on a 4K/5K display),
-// promote the best native compressed mode to preferred.
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const DpDscSinkCaps &sink)
 {
   if (!sink.versionMinor || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
-  uint32_t nativeW = 0, nativeH = 0, nativeArea = 0;
-  for (size_t i = 0; i < edid.modeCount; ++i) {
-    const DpTiming &t = edid.modes[i].timing;
-    const uint32_t area = uint32_t(t.hActive) * t.vActive;
-    if (!edid.modes[i].vic && area > nativeArea) {
-      nativeArea = area;
-      nativeW = t.hActive;
-      nativeH = t.vActive;
-    }
-  }
-  const size_t beforeCount = table.count;
+  table.dscBudget = link;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
       const EdidMode &mode = edid.modes[i];
       const DpTiming &t = mode.timing;
       DpExternalTiming timing;
-      if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link, timing) ||
-          !dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink).slices) continue;
+      if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link)) continue;
+      const auto config = dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink);
+      if (!config.slices || !dpCarried(mode, link, config.slices, timing)) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
       if (index == table.count) table.modes[table.count++] = timing;
-    }
-  }
-  if (nativeArea && table.count > beforeCount) {
-    const DpExternalTiming &cur = table.modes[table.preferred];
-    if (uint32_t(cur.horizontal.active) * cur.vertical.active < nativeArea) {
-      size_t bestIdx = table.count;
-      for (size_t i = beforeCount; i < table.count; ++i) {
-        const DpExternalTiming &cand = table.modes[i];
-        if (cand.horizontal.active != nativeW || cand.vertical.active != nativeH) continue;
-        if (bestIdx == table.count) {
-          bestIdx = i;
-          continue;
-        }
-        const DpExternalTiming &best = table.modes[bestIdx];
-        const bool candSmooth = cand.refresh16_16 >= (50u << 16), bestSmooth = best.refresh16_16 >= (50u << 16);
-        if (candSmooth != bestSmooth ? candSmooth : cand.refresh16_16 > best.refresh16_16) bestIdx = i;
-      }
-      if (bestIdx < table.count) table.preferred = bestIdx;
     }
   }
 }

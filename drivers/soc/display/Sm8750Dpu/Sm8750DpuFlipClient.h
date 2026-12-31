@@ -32,9 +32,9 @@ enum Sm8750DpuOutputId : uint32_t { kSm8750DpuPanel = 0, kSm8750DpuExternal = 1 
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"
 #define kSm8750DpuVsyncVersion 2u
-// Linux drm_vblank.c drm_vblank_offdelay: the vsync interrupt stays on this long after the last activity.
-// Panel-idle timeout before disabling vsync IRQ and engaging AVR static-screen 60 Hz drop.
-constexpr uint32_t kSm8750DpuVsyncOffDelayMs = 2000;
+// The vsync interrupt stays on, and the panel at its rate, for this many frames after the last activity, about a tenth of a second: a
+// film's 24 pictures a second are no still picture, whose long frame (Flipper::still) would hold the next one back.
+constexpr uint32_t kSm8750DpuVsyncOffFrames = 12;
 
 enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state
@@ -50,7 +50,7 @@ struct Sm8750DpuVsyncRequest {
   uint32_t version;             // kSm8750DpuVsyncVersion
   uint32_t output;              // Sm8750DpuOutputId
   uint32_t op;                  // Sm8750DpuVsyncOp
-  uint32_t idleFrames;          // for Activity (0 -> kSm8750DpuVsyncOffDelayMs of frames)
+  uint32_t idleFrames;          // for Activity (0 -> kSm8750DpuVsyncOffFrames)
   Sm8750DpuVsyncCallback callback;
   void *context;
   // out
@@ -94,7 +94,8 @@ enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipClean,         // required pixel clean failed
   kSm8750DpuFlipLatch,         // the hardware did not latch in time: that frame only
   kSm8750DpuFlipVersionMismatch,
-  kSm8750DpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
+  kSm8750DpuFlipPaused,        // panel asleep or unsafe, no external display: keep the request and retry after wake
+  kSm8750DpuFlipNativeRequired, // no scaler available; the last base and cursor may have latched
   kSm8750DpuFlipResults
 };
 
@@ -106,7 +107,7 @@ enum Sm8750DpuCursorOp : uint32_t {
 
 struct Sm8750DpuCursorRequest {
   uint32_t op;                // Sm8750DpuCursorOp
-  void *surface;              // IOSurface or scaled cursor buffer (OSObject), retained while mapped
+  void *surface;              // cursor IOSurface (OSObject); retained while mapped in cursor slot
   void *memory;               // cursor IOMemoryDescriptor
   uint64_t offset;            // pixel byte offset inside memory
   uint64_t rowBytes, width, height;
@@ -154,7 +155,7 @@ inline bool sm8750DpuFlipResultFits(uint32_t bytes)
 inline const char *sm8750DpuFlipResultName(uint32_t r)
 {
   static const char *const names[kSm8750DpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "version", "paused"};
+                                                           "slots", "clean", "latch", "version", "paused", "native-required"};
   return r < kSm8750DpuFlipResults ? names[r] : "?";
 }
 

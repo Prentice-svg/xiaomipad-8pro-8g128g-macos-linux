@@ -260,9 +260,8 @@ def usb_host():
     host = DRIVERS / 'soc/usb/host'
     power = DRIVERS / 'soc/power'
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'PianoUsbHostBoard.h')
-    compile_driver('Sm8750UsbHost', [host / 'Sm8750UsbHost' / n for n in ('Sm8750UsbHost.cpp', 'Usbss.cpp')],
-                   [host / 'Sm8750UsbHost', DRIVERS / 'soc/usb/Sm8750Dwc3', power / 'Sm8750Power', INCLUDE,
-                    DRIVERS / 'common/tlmm', DRIVERS / 'common/usbss'],
+    compile_driver('Sm8750UsbHost', [host / 'Sm8750UsbHost/Sm8750UsbHost.cpp'],
+                   [host / 'Sm8750UsbHost', DRIVERS / 'soc/usb/Sm8750Dwc3', power / 'Sm8750Power', INCLUDE],
                    descriptor=host / 'Sm8750UsbHost.json')
     abi = host / 'tooling/k27/xhci-abi.py'
     base = INPUTS / 'desktop_collection.bin'
@@ -376,6 +375,13 @@ def sensors_driver():
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'Sm8750Sensors.json')
 
 
+def fingerprint_driver():
+    folder = board_driver_dir('fingerprint')
+    # Private BSD namei.h uses volatile assignment expressions in kern/smr.h.
+    compile_driver('PianoFingerprint', sorted(folder.glob('*.cpp')), extra_flags=['-std=gnu++17'],
+                   descriptor=folder / 'PianoFingerprint.json')
+
+
 def ir_driver():
     ir = board_driver_dir('ir')
     compile_driver('PianoIR', [ir / 'PianoIR.cpp'], descriptor=ir / 'PianoIR.json')
@@ -437,6 +443,8 @@ def run_group(name):
         backlight()
     elif name == 'touch':
         touch_driver()
+    elif name == 'fingerprint':
+        fingerprint_driver()
     elif name == 'ir':
         ir_driver()
     elif name == 'input':

@@ -47,6 +47,15 @@ class LocalizationTest(unittest.TestCase):
             table[key] = value
         return table
 
+    def test_fingerprint_states(self):
+        states = "title checking disabled driver abi helper denied error unreachable reachable".split()
+        reachable = {"en": "Broker reachable", "zh-Hans": "代理服务可连接", "zh-Hant": "代理服務可連線"}
+        for lang, wording in reachable.items():
+            table = self.table(lang)
+            self.assertEqual(len({table["fp." + key] for key in states}), len(states))
+            self.assertEqual(table["fp.reachable"], wording)
+            self.assertNotIn("Touch ID", table["fp.title"])
+
     def test_runtime_keys_and_parity(self):
         en, zh = self.table('en'), self.table('zh-Hans')
         hant = self.table('zh-Hant')
@@ -62,6 +71,10 @@ class LocalizationTest(unittest.TestCase):
             with self.subTest(key=key):
                 for table in (zh, hant):
                     self.assertEqual(SPEC.findall(en[key]), SPEC.findall(table[key]))
+        for table in (en, zh, hant):
+            self.assertNotEqual(table['osk.show'], table['osk.hide'])
+            self.assertNotEqual(table['osk.protected'], table['osk.unavailable'])
+            self.assertTrue(table['osk.auto'] and table['osk.hint'])
         self.assertEqual(zh['panel.mem.kv.wired'], '固定内存')
         self.assertNotIn('Free', en['panel.mem.kv.availSwap'])
         self.assertNotIn(chr(96), en['changelog.upgradeHint'])

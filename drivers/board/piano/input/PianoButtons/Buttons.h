@@ -6,6 +6,7 @@
 #define PIANO_BUTTONS_BUTTONS_H
 #include <stdint.h>
 #include "HidReports.h"
+#include "PowerKey.h"
 #include "Sm8750Irq.h"
 #include <PianoInputBoard.h>
 
@@ -41,26 +42,102 @@ inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
 // stable state (held at start, or a level that reads as held when it is not) is reported only after it has been up once.
 struct Debounce {
   uint8_t candidate = 0, stable = 0, armed = 0;
-  bool primed = false, settled = false;   // settled: `stable` holds a debounced state
-  uint64_t since = 0;
+  bool primed = false;
+  uint64_t since[3]{};   // one per physical key, in report bit order
 
   // Returns the keys to report as down after the sample taken at `ms` (milliseconds, any origin).
   uint8_t update(bool valid, uint8_t keys, uint64_t ms)
   {
     keys = valid ? uint8_t(keys & kKeysAll) : 0;
-    if (!primed || keys != candidate || ms < since) {
-      candidate = keys;
-      since = ms;
-      primed = true;
-    } else if (ms - since >= kDebounceMs) {
-      stable = candidate;
-      settled = true;
+    uint8_t bit = 1;
+    for (uint64_t &start : since) {
+      if (!primed || ((keys ^ candidate) & bit) || ms < start) {
+        start = ms;
+      } else if (ms - start >= kDebounceMs) {
+        stable = uint8_t((stable & ~bit) | (keys & bit));
+        if (!(keys & bit)) armed |= bit;
+      }
+      bit <<= 1;
     }
-    if (settled) armed |= uint8_t(~stable & kKeysAll);
+    candidate = keys;
+    primed = true;
     return uint8_t(stable & armed);
   }
   // A key reads down, is held down, or a change is being debounced: sample every kPollMs.
-  bool busy() const { return candidate || stable || !settled; }
+  bool busy() const { return candidate || stable || armed != kKeysAll; }
+};
+
+// Adapted from yzddmr6/onepluspad-2pro-macos 99d2b9a1c38a434be5ad628b9edae93be050b299.
+// Piano's RESIN key is volume down (boards/piano/board.toml [input]), unlike Erhai.
+constexpr uint8_t kScreenshotKeys = kKeyPower | kKeyVolumeDown;
+constexpr uint32_t kComboMs = 150;  // Android KeyCombinationManager COMBINE_KEY_DELAY_MILLIS
+
+struct ComboStep {
+  uint8_t keys;
+  bool consumePower, screenshot;
+};
+
+class KeyCombo {
+ public:
+  // PowerKey keeps its original press time. Only a leading volume-down needs
+  // buffering: flush a tap on release or a hold when the pairing window closes.
+  ComboStep update(uint8_t down, bool enabled, bool valid, uint64_t ms)
+  {
+    ComboStep out{down, false, false};
+    const bool pair = down == kScreenshotKeys;
+    switch (state_) {
+    case State::idle:
+      if (!down) break;
+      since_ = ms;
+      if (!enabled || (down & kKeyVolumeUp)) state_ = State::pass;
+      else state_ = pair ? State::pair : down == kKeyPower ? State::power : State::volume;
+      break;
+    case State::volume:
+    case State::power:
+      if (enabled && pair && ms - since_ <= kComboMs) {
+        if (state_ == State::volume) since_ = ms;
+        state_ = State::pair;
+      } else if (!enabled || ms - since_ >= kComboMs || down != (state_ == State::power ? kKeyPower : kKeyVolumeDown)) {
+        if (valid && state_ == State::volume && !(down & kKeyVolumeDown)) pendingVolume_ = true;
+        state_ = State::pass;
+      }
+      break;
+    case State::pair:
+      if (!enabled || (down & kKeyVolumeUp)) state_ = State::pass;
+      else if (ms - since_ >= kLongPressMs) state_ = State::longPower;
+      else if (!pair) {
+        state_ = State::consumed;
+        // Debounce releases keys on a prolonged read fault. Do not turn
+        // that synthetic release into either a screenshot or a sleep request.
+        out.consumePower = true;
+        out.screenshot = valid;
+      }
+      break;
+    case State::longPower:
+    case State::consumed:
+    case State::pass:
+      break;
+    }
+    if (state_ == State::volume || state_ == State::pair || state_ == State::longPower) out.keys &= ~kKeyVolumeDown;
+    if (state_ == State::consumed) out.keys &= ~kScreenshotKeys;
+    if (!down) state_ = State::idle;
+    return out;
+  }
+
+  // A short tap has no held key to retry on the next sample. Keep the
+  // press until HID accepts it, then let normal report handling release it.
+  template <class Send>
+  bool flushVolume(uint8_t report, Send send)
+  {
+    if (pendingVolume_) pendingVolume_ = !send(uint8_t(report | kKeyVolumeDown));
+    return !pendingVolume_;
+  }
+
+ private:
+  bool pendingVolume_ = false;
+  enum class State : uint8_t { idle, volume, power, pair, longPower, consumed, pass };
+  State state_ = State::idle;
+  uint64_t since_ = 0;
 };
 
 // After a sample: how long to wait for the next one, unless an interrupt ends it. again: a report is still to be delivered.

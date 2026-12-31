@@ -150,7 +150,7 @@ void modelUnmap(void *,void *handle)
 }
 void modelBarrier(void *) {++w->barriers;if(w->log.empty() || w->log.back()!=EvBarrier)w->log.push_back(EvBarrier);}
 
-Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr,nullptr,nullptr};
+Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr};
 const A830ZapMemoryOps memoryOps={nullptr,modelAlloc,modelFree,modelMap,modelUnmap,modelBarrier};
 Sm8750Scm scm;
 

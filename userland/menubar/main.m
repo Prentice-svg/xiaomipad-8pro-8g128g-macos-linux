@@ -7,10 +7,13 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
 #import "BootSwitch.h"
+#import "DiagnosticsSanitizer.h"
+#import "DisplayRefreshPolicy.h"
 #import "MenuBarRenderer.h"
 #import "RotationPreference.h"
 #import "StatusFormat.h"
 #import "StatusPopoverView.h"
+#import "../osk/OskMessages.h"
 #import "StatusPrefs.h"
 #import "SystemMetrics.h"
 #import "UpdateChecker.h"
@@ -204,9 +207,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSMenuItem *_updateMenuItem;
     NSMenuItem *_changelogMenuItem;
     NSMenuItem *_customizeMenuItem;
-    NSMenuItem *_refreshRateMenuItem;
-    NSMenu *_refreshRateMenu;
     NSMenuItem *_rotationLockMenuItem;
+    NSMenuItem *_refreshMenuItem;
     NSMenuItem *_aboutMenuItem;
 }
 
@@ -365,33 +367,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _customizeMenuItem.target = self;
     [self.adminMenu addItem:_customizeMenuItem];
 
-    _refreshRateMenu = [[NSMenu alloc] initWithTitle:@"刷新率"];
-    _refreshRateMenu.autoenablesItems = NO;
-    static const struct { NSInteger hz; NSString *title; } kRateItems[] = {
-        { 60,  @"60 Hz（省电）" },
-        { 90,  @"90 Hz（均衡 / 静止降 60 Hz）" },
-        { 120, @"120 Hz（推荐 / 静止降 60 Hz）" },
-        { 144, @"144 Hz（高刷 / 静止降 60 Hz）" },
-    };
-    for (size_t i = 0; i < sizeof(kRateItems) / sizeof(kRateItems[0]); ++i) {
-        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:kRateItems[i].title
-                                                      action:@selector(selectRefreshRate:)
-                                               keyEquivalent:@""];
-        item.target = self;
-        item.tag = kRateItems[i].hz;
-        [_refreshRateMenu addItem:item];
-    }
-    _refreshRateMenuItem = [[NSMenuItem alloc] initWithTitle:@"屏幕刷新率"
-                                                      action:nil
-                                               keyEquivalent:@""];
-    _refreshRateMenuItem.submenu = _refreshRateMenu;
-    [self.adminMenu addItem:_refreshRateMenuItem];
-
     _rotationLockMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"admin.lockRotation")
                                                        action:@selector(toggleRotationLock:)
                                                 keyEquivalent:@""];
     _rotationLockMenuItem.target = self;
     [self.adminMenu addItem:_rotationLockMenuItem];
+
+    _refreshMenuItem = [self.adminMenu addItemWithTitle:L(@"admin.refreshRate") action:nil keyEquivalent:@""];
+    NSMenuItem *exportItem = [self.adminMenu addItemWithTitle:L(@"admin.export")
+        action:@selector(exportDiagnostics:) keyEquivalent:@""];
+    exportItem.target = self;
 
     NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"xiaomipad-8pro-macos-linux"
                                                                        withString:kProjectName];
@@ -412,6 +397,48 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                keyEquivalent:@"q"];
     quitItem.target = self;
     [self.adminMenu addItem:quitItem];
+}
+
+// Snapshot the same main-thread values as the popover. Never collect logs,
+// interface names, private paths or arbitrary files for export.
+- (void)exportDiagnostics:(id)sender {
+    (void)sender;
+    Diagnostics report = {0};
+    if (_cpu.valid && _cpu.totalPercent >= 0 && _cpu.totalPercent <= 100)
+        diagAdd(&report, "cpu_percent", (uint64_t)round(_cpu.totalPercent));
+    if (_mem.valid) {
+        diagAdd(&report, "memory_used_bytes", _mem.usedBytes);
+        diagAdd(&report, "memory_total_bytes", _mem.totalBytes);
+    }
+    if (_details.speedLimitValid) diagAdd(&report, "cpu_limit_percent", _details.cpuSpeedLimitPct);
+    if (_details.gpuValid) diagAdd(&report, "gpu_max_mhz", _details.gpuMaxMhz);
+    if (_details.gpuCeilingValid) diagAdd(&report, "gpu_ceiling_mhz", _details.gpuCeilingMhz);
+    if (_details.displayValid) {
+        diagAdd(&report, "display_width", _details.displayWidthPx);
+        diagAdd(&report, "display_height", _details.displayHeightPx);
+    }
+    if (_power.percentValid && _power.percent >= 0) diagAdd(&report, "battery_percent", _power.percent);
+    if (_power.voltageValid && _power.voltageMv > 0) diagAdd(&report, "battery_mv", _power.voltageMv);
+    if (_net.valid) diagAdd(&report, "network_errors", _net.totalErrors);
+    if (_details.uptimeValid) diagAdd(&report, "uptime_seconds", _details.uptimeSeconds);
+
+    time_t now = time(NULL);
+    struct tm date;
+    char name[64];
+    bool saved = false;
+    if (report.used && localtime_r(&now, &date) &&
+        strftime(name, sizeof(name), "PianoStatus-%Y%m%d-%H%M%S.txt", &date)) {
+        NSString *desktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+        int fd = open(desktop.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd >= 0) {
+            saved = diagPublish(fd, name, &report);
+            close(fd);
+        }
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = L(saved ? @"export.saved" : @"export.failed");
+    if (saved) alert.informativeText = [NSString stringWithUTF8String:name];
+    [alert runModal];
 }
 
 #pragma mark - Sparklines & Bar Image
@@ -903,9 +930,37 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
 }
 
+- (void)popoverRequestKeyboard:(NSString *)command {
+    if (!_popoverOpen || [self isSuspended]) return;
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:OSK_REQUEST object:command
+        userInfo:nil deliverImmediately:YES];
+}
+
+- (void)keyboardState:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    if (_popoverOpen && [info[@"shown"] isKindOfClass:NSNumber.class] &&
+        [info[@"auto"] isKindOfClass:NSNumber.class] && [info[@"blocked"] isKindOfClass:NSNumber.class])
+        [_popoverController updateKeyboard:(KeyboardState){true, [info[@"shown"] boolValue],
+            [info[@"auto"] boolValue], [info[@"blocked"] boolValue]}];
+}
+
+- (void)keyboardProcessChanged:(NSNotification *)note {
+    (void)note;
+    [self popoverRequestKeyboard:OSK_QUERY];
+}
+
 - (void)popoverWillShow:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = YES;
+    if (self.popover.behavior == NSPopoverBehaviorTransient) [_popoverController checkFingerprint];
+    [_popoverController updateKeyboard:(KeyboardState){0}];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardState:)
+        name:OSK_STATE object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    // Assistive Control may still be starting when Universal Access writes the preference.
+    for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(keyboardProcessChanged:)
+            name:name object:nil];
+    [self popoverRequestKeyboard:OSK_QUERY];
     // Avoid presenting a previous attachment or enabled controls while loading.
     _power = (PianoPowerSample){0};
     [self refreshPopoverTelemetry];
@@ -919,6 +974,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = NO;
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:self name:OSK_STATE object:nil];
+    for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:name object:nil];
     _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (_popoverController.isCustomizeMode) {
         _popoverController.customizeMode = NO;
@@ -968,9 +1026,79 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_updater showChangelogPanel];
 }
 
+static RefreshMode describeMode(CGDisplayModeRef mode) {
+    return (RefreshMode){CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode),
+        CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), CGDisplayModeGetRefreshRate(mode),
+        CGDisplayModeIsUsableForDesktopGUI(mode), CGDisplayModeGetIOFlags(mode)};
+}
+
+- (NSMenu *)ratesForDisplay:(NSNumber *)number {
+    CGDirectDisplayID display = number.unsignedIntValue;
+    if (!display || !CGDisplayIsActive(display)) return nil;
+    CGDisplayModeRef active = CGDisplayCopyDisplayMode(display);
+    if (!active) return nil;
+    NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, NULL));
+    RefreshMode *list = calloc(modes.count, sizeof(*list));
+    RefreshMode current = describeMode(active);
+    for (NSUInteger i = 0; list && i < modes.count; ++i) {
+        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)modes[i];
+        list[i] = describeMode(mode);
+    }
+    CGDisplayModeRelease(active);
+    RefreshPolicy policy = refreshPolicy(current, list, list ? modes.count : 0);
+    free(list);
+    if (!policy.available) return nil;
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    for (size_t i = 0; i < policy.count; ++i) {
+        RefreshChoice choice = policy.choices[i];
+        NSString *title = [NSString stringWithFormat:@"%d Hz", choice.hz];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(changeRefresh:) keyEquivalent:@""];
+        item.target = self;
+        item.state = choice.selected ? NSControlStateValueOn : NSControlStateValueOff;
+        item.enabled = !choice.selected;
+        item.representedObject = @[number, modes[choice.index]];
+    }
+    return menu;
+}
+
+- (void)changeRefresh:(NSMenuItem *)sender {
+    NSArray *selection = sender.representedObject;
+    NSNumber *number = selection.firstObject;
+    CGDisplayModeRef requested = (__bridge CGDisplayModeRef)selection.lastObject;
+    // Recheck capabilities and geometry after hotplug or a concurrent mode change.
+    for (NSMenuItem *item in [self ratesForDisplay:number].itemArray) {
+        NSArray *candidate = item.representedObject;
+        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)candidate.lastObject;
+        if (!item.enabled || ![item.title isEqualToString:sender.title] ||
+            CGDisplayModeGetIODisplayModeID(mode) != CGDisplayModeGetIODisplayModeID(requested)) continue;
+        CGDisplayConfigRef config = NULL;
+        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) break;
+        if (CGConfigureDisplayWithDisplayMode(config, number.unsignedIntValue, mode, NULL) != kCGErrorSuccess)
+            CGCancelDisplayConfiguration(config);
+        else if (CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess)
+            return;
+        break;
+    }
+    NSBeep();
+}
+
+- (void)updateRefreshMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    for (NSScreen *screen in NSScreen.screens) {
+        NSMenu *rates = [self ratesForDisplay:screen.deviceDescription[@"NSScreenNumber"]];
+        if (!rates) continue;
+        NSMenuItem *item = [menu addItemWithTitle:screen.localizedName action:nil keyEquivalent:@""];
+        item.submenu = rates;
+    }
+    _refreshMenuItem.hidden = menu.numberOfItems == 0;
+    _refreshMenuItem.submenu = menu;
+}
+
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView {
+    [self updateRefreshMenu];
     [self refreshUpdateState];
-    [self syncRefreshRateMenu];
     BOOL locked = NO;
     BOOL known = rotationLocked(&locked, YES);
     [self displayRotationLock:locked known:known];
@@ -1133,56 +1261,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     [NSApp activateIgnoringOtherApps:YES];
     [NSApp orderFrontStandardAboutPanelWithOptions:opts];
-}
-
-- (void)syncRefreshRateMenu {
-    CGDirectDisplayID disp = CGMainDisplayID();
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(disp);
-    NSInteger curHz = cur ? (NSInteger)llround(CGDisplayModeGetRefreshRate(cur)) : 0;
-    if (cur) CFRelease(cur);
-    _refreshRateMenuItem.title = curHz > 0
-        ? [NSString stringWithFormat:@"屏幕刷新率（当前 %ld Hz）", (long)curHz]
-        : @"屏幕刷新率";
-    for (NSMenuItem *item in _refreshRateMenu.itemArray) {
-        item.state = (item.tag == curHz) ? NSControlStateValueOn : NSControlStateValueOff;
-    }
-}
-
-- (void)selectRefreshRate:(id)sender {
-    NSInteger targetHz = [(NSMenuItem *)sender tag];
-    if (targetHz <= 0) return;
-    CGDirectDisplayID disp = CGMainDisplayID();
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(disp);
-    if (!cur) return;
-    size_t curW = CGDisplayModeGetWidth(cur);
-    size_t curH = CGDisplayModeGetHeight(cur);
-    size_t curPW = CGDisplayModeGetPixelWidth(cur);
-    size_t curPH = CGDisplayModeGetPixelHeight(cur);
-    CFRelease(cur);
-
-    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(disp, (__bridge CFDictionaryRef)opts);
-    if (!modes) return;
-    CGDisplayModeRef best = NULL;
-    CFIndex n = CFArrayGetCount(modes);
-    for (CFIndex i = 0; i < n; ++i) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        if ((NSInteger)llround(CGDisplayModeGetRefreshRate(m)) != targetHz) continue;
-        if (CGDisplayModeGetWidth(m) == curW && CGDisplayModeGetHeight(m) == curH &&
-            CGDisplayModeGetPixelWidth(m) == curPW && CGDisplayModeGetPixelHeight(m) == curPH) {
-            best = m;
-            break;
-        }
-        if (!best && CGDisplayModeGetWidth(m) == curW && CGDisplayModeGetHeight(m) == curH) {
-            best = m;
-        }
-    }
-    if (best) {
-        CGDisplaySetDisplayMode(disp, best, NULL);
-        [self syncRefreshRateMenu];
-        [self requestSample:YES];
-    }
-    CFRelease(modes);
 }
 
 - (void)displayRotationLock:(BOOL)locked known:(BOOL)known {

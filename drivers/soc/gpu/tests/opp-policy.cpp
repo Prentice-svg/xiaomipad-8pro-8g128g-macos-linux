@@ -74,6 +74,15 @@ static void testDisplayedFrames()
             CHECK(d.fps()>59 && d.fps()<61 && d.mhz()<620 && d.high()==0);
         }
     }
+    {   // A video with a frame of the interface between two of its own, about three times a second.
+        GovernedDesk g;
+        const Desk::Load video={.kcycles=4100,.startMs=2.5,.everyRefresh=2},both={.kcycles=4100,.startMs=2.5};
+        const auto seconds=[&](unsigned n) {for(n*=3;n;--n)g.desk.run(&video,325),g.desk.run(&both,Desk::Refresh/1e6);};
+        seconds(1);
+        g.desk.count();
+        seconds(5);
+        CHECK(g.desk.fps()>59 && g.desk.mhz()<700 && g.desk.high()<0.15);
+    }
     {   // From a video to an animation: every refresh again at once.
         GovernedDesk g;
         const Desk::Load video={.kcycles=3700,.startMs=4.5,.everyRefresh=2},drag={.kcycles=2700};
@@ -87,6 +96,11 @@ static void testDisplayedFrames()
         const Desk &d=g.settled({.kcycles=4200,.startMs=4.5,.ahead=1});
         CHECK(d.fps()>59 && d.high()==0);
     }
+    {   // An animation begun on a quiet desktop, one frame at a time: a frame that misses its refresh does not make it a video.
+        GovernedDesk g;
+        const Desk &d=g.settled({.kcycles=2700,.startMs=4.5,.ahead=1});
+        CHECK(d.fps()>119);
+    }
     {   // One heavy frame among light ones: forgotten after some windows, and the light ones never double on it.
         GovernedDesk g;
         const Desk::Load light={.kcycles=700},heavy={.kcycles=6000};
@@ -97,6 +111,34 @@ static void testDisplayedFrames()
         for(unsigned i=0;i<15;++i) {g.desk.run(&light,10);if(g.dcvs.level()>most)most=g.dcvs.level();}
         CHECK(most>before && g.dcvs.level()==before);
     }
+}
+
+static void testWaitedWork()
+{
+    // A third of a millisecond at the top clock, waited for by a CPU that then needs one for the next piece; nothing was shown yet, or a caret.
+    const Desk::Load caret={.kcycles=300,.everyRefresh=60};
+    for(const bool shown:{false,true}) {
+        GovernedDesk g;
+        if(shown)g.settled(caret);
+        g.desk.waited(330,1,500);
+        g.desk.count();
+        const double rate=g.desk.waited(330,1,3000);
+        CHECK(rate>550 && g.desk.mhz()<600);
+    }
+    // The same share of the time with frames of a display whose deadlines the clock does not follow, 15 a second.
+    A830Governor governor;
+    uint64_t now=1000000000;
+    const auto windows=[&](bool shown) {
+        for(unsigned i=0;i<24;++i,now+=16666667) {if(shown && i%4==0)governor.shown(now);governor.window(now,400000,450);}
+        return governor.khz();
+    };
+    CHECK(windows(true)==240000);
+    CHECK(windows(false)==400000);
+    CHECK(windows(true)==240000);
+    governor.shown(now);
+    governor.shown(now-100000000); // late report from another display
+    governor.window(now,400000,450);
+    CHECK(governor.khz()==240000);
 }
 
 static void testIdleAndResume()
@@ -390,6 +432,44 @@ static void testPrewakeCeiling()
     }
 }
 
+static uint64_t residencyTotal(const A830Dcvs &dcvs)
+{
+    uint64_t total=0;
+    for(auto duration:dcvs.stats().levelNs)total+=duration;
+    return total;
+}
+
+static void testRecoveryAccounting()
+{
+    constexpr uint64_t Ms=1000000ull;
+    GovernedDesk g;
+    const auto &ns=g.dcvs.stats().levelNs;
+    const uint64_t start=gEnv.now;
+    gOps.during=[](const std::string &op) {if(op=="gmuStart")gEnv.now+=3*Ms;};
+
+    // Failed slumber leaves the GPU down both before and during the restart.
+    gOps.fail["rsccSleep"]=kIOReturnTimeout;
+    CHECK(g.power.enterSlumber(A830SlumberFull)==kIOReturnTimeout);
+    CHECK(g.power.phase()==A830PowerRecovering && g.recovery.pending());
+    gEnv.now+=7*Ms;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(residencyTotal(g.dcvs)==gEnv.now-start);
+    CHECK(g.power.phase()==A830PowerActive && ns[0]==10*Ms && ns[1]==0);
+
+    // A reported HFI fault leaves the GPU active until recovery starts.
+    const uint8_t level=g.dcvs.level();
+    g.recovery.report(A830FaultHfi,0);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    gEnv.now+=5*Ms;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(residencyTotal(g.dcvs)==gEnv.now-start);
+    CHECK(g.recovery.lost() && ns[level]==5*Ms && ns[0]==13*Ms);
+    gEnv.now+=2*Ms;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(residencyTotal(g.dcvs)==gEnv.now-start);
+    CHECK(ns[level]==5*Ms && ns[0]==15*Ms);
+}
+
 static void testInputPrewakeAndBoost()
 {
     constexpr uint64_t Ms=1000000ull;
@@ -426,12 +506,16 @@ static void testInputPrewakeAndBoost()
     CHECK(dcvs.level()==1);
 
     // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
+    const auto &ns=dcvs.stats().levelNs;
+    const uint64_t activeBefore=ns[1],totalBefore=residencyTotal(dcvs);
     gEnv.now+=600*Ms;
     dcvs.serviceTick(gEnv.now);
+    CHECK(power.phase()==A830PowerSlumber && ns[1]==activeBefore+600*Ms && ns[0]==0);
     gEnv.now+=600*Ms;
     next=dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerSlumber);
     CHECK(next>=gEnv.now+500*Ms);
+    CHECK(ns[0]==600*Ms);
 
     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
     const uint32_t wakesSlumber=gEnv.wakes;
@@ -440,6 +524,8 @@ static void testInputPrewakeAndBoost()
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
+    CHECK(residencyTotal(dcvs)==totalBefore+1201*Ms);
+    CHECK(ns[0]==601*Ms && ns[1]==activeBefore+600*Ms);
 
     // 4. Thermal/external ceiling still dominates touch boost.
     adreno830_dcvs_set_ceiling(525000);
@@ -498,7 +584,9 @@ int main()
     testVoteFailures();
     testSuspendFailures();
     testSlumberAfterFailure();
+    testRecoveryAccounting();
     testThermalVoteRounding();
+    testWaitedWork();
     testDisplayedFrames();
     testIdleAndResume();
     testIdleRace();

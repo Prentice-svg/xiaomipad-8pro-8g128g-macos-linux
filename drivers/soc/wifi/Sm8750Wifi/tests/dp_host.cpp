@@ -6,12 +6,17 @@
 // sent (every field of its descriptor) and its completion, and the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
 #include "WifiDp.h"
+#include "WifiWlfw.h"
+#include "WifiNet.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <vector>
 
+struct __mbuf {
+  uint8_t prefix[9], rest[55];
+};
 using namespace sm8750wifi;
 static constexpr uint64_t kMsiAddress = 0x120c01000ull;
 static int failures;
@@ -102,8 +107,81 @@ static std::vector<uint8_t> ethFrame(uint16_t type, uint32_t payload, uint8_t fi
   return f;
 }
 
+// Exercise the worker's queue and DMA transaction without a NIC or a kernel mbuf allocator.
+static void queuedPackets()
+{
+  NetFrame slots[4]{};
+  NetQueue q;
+  q.slot = slots;
+  q.slots = 4;
+  __mbuf packets[4]{};
+  std::vector<__mbuf *> retired;
+  auto retire = [&](__mbuf *packet) { retired.push_back(packet); };
+  auto offer = [&](unsigned index, uint32_t length = 64) {
+    return netOffer(q, true, false, true, length, [&](NetFrame &f) {
+      f.packet = &packets[index];
+      return true;
+    }, SM8750_WIFI_CSUM_TCP4);
+  };
+  CHECK(offer(0, 9000) == NetOffer::badFrame && !slots[0].packet);
+  CHECK(offer(0) == NetOffer::queued && offer(1) == NetOffer::queued);
+  CHECK(offer(2) == NetOffer::retry && !slots[2].packet);
+  uint8_t raw[64]{};
+  CHECK(netQueuePut(q, raw, sizeof raw, true));
+  Dp d{};
+  alignas(64) uint8_t ring[64]{}, storage[192]{};
+  uint8_t *dma = storage + 64;
+  storage[63] = storage[128] = 0xa5;
+  uint32_t tail = 8;
+  d.txReady = true;
+  d.tx[0].va = dma;
+  d.tx[0].nextFree = kDpTxBuffers;
+  d.tcl.va = ring;
+  d.tcl.theirs = &tail;
+  d.tcl.entries = 2;
+  d.tcl.words = 8;
+  unsigned fills = 0;
+  auto attempt = [&](bool fail) {
+    const NetFrame &f = *netQueuePeek(q);
+    const auto result = dpStageTx(d, f.length, f.csumFlags, [&](uint8_t *dst) {
+      CHECK(dst == dma);
+      ++fills;
+      std::memcpy(dst, f.packet->prefix, 9);
+      if (fail) return false;
+      std::memcpy(dst + 9, f.packet->rest, 55);
+      return true;
+    });
+    if (result != TxStage::blocked) netQueuePop(q, result == TxStage::sent, retire);
+    return result;
+  };
+  CHECK(attempt(false) == TxStage::blocked && !fills && retired.empty());
+  tail = 0;
+  d.freeTx = kDpTxBuffers;
+  CHECK(attempt(false) == TxStage::blocked && !fills && retired.empty());
+  d.freeTx = 0;
+  CHECK(attempt(true) == TxStage::invalid && d.freeTx == 0 && !d.tx[0].busy && !d.tcl.ours && !d.st.txFrames);
+  packets[1].prefix[8] = 42;
+  packets[1].rest[0] = 99;
+  CHECK(attempt(false) == TxStage::sent && d.tx[0].busy && d.tcl.ours == 1);
+  CHECK(dma[8] == 42 && dma[9] == 99 && (get32(ring + 16) & kDpTclCksumTcp4));
+  CHECK(fills == 2 && retired.size() == 2 && q.dropped == 1 && q.sent == 1);
+  CHECK(storage[63] == 0xa5 && storage[128] == 0xa5);
+  CHECK(netQueueResume(q) && !netQueueResume(q));
+  CHECK(!netQueuePeek(q)->packet && netQueuePeek(q)->isControl());
+  CHECK(offer(2) == NetOffer::queued);
+  netQueueClear(q, retire);
+  // Reuse slots before freeing the detached batch. Raw frames must never inherit stale mbufs.
+  CHECK(offer(3) == NetOffer::queued && netQueuePut(q, raw, sizeof raw, true));
+  CHECK(slots[0].packet == &packets[3] && !slots[1].packet && retired.size() == 3);
+  netQueueClear(q, retire);
+  netQueueClear(q, retire);
+  CHECK(retired.size() == 4 && !netQueueCount(q));
+  for (size_t i = 0; i < retired.size(); ++i) CHECK(retired[i] == &packets[i]);
+}
+
 int main()
 {
+  queuedPackets();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 32u << 20;
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
@@ -796,8 +874,14 @@ int main()
   }
 
   // ---- the transmit side (MMIO-free staging + batched doorbell + checksum offload)
+  auto stage = [](Dp &d, const uint8_t *frame, uint32_t length, uint32_t flags = 0) {
+    return dpStageTx(d, length, flags, [&](uint8_t *dst) {
+      std::memcpy(dst, frame, length);
+      return true;
+    }) == TxStage::sent;
+  };
   auto sendOne = [&](const uint8_t *frame, uint32_t len, uint32_t csum = 0) {
-    if (!dpStageTx(dp, frame, len, csum)) return false;
+    if (!stage(dp, frame, len, csum)) return false;
     dpFlushTx(dp, io);
     return true;
   };
@@ -846,9 +930,9 @@ int main()
     const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
     const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
     const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
-    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
-    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
-    CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
+    CHECK(stage(dp, ip.data(), uint32_t(ip.size()), c0));
+    CHECK(stage(dp, ip.data(), uint32_t(ip.size()), c1));
+    CHECK(stage(dp, ip.data(), uint32_t(ip.size()), c2));
     CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
     CHECK(get32(dp.tcl.va + ((slotStart + 0) % dp.tcl.entries) * 32 + 16) ==
           (uint32_t(ip.size()) | kDpTclCksumIp4 | kDpTclCksumTcp4));
@@ -905,7 +989,7 @@ int main()
   uint32_t sent = 0;
   while (true) {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
-    if (!dpStageTx(dp, out.data(), uint32_t(out.size()))) break;
+    if (!stage(dp, out.data(), uint32_t(out.size()))) break;
     ++sent;
   }
   dpFlushTx(dp, io);
@@ -920,7 +1004,7 @@ int main()
     put32(e + 8, kDpRelSrcTqm);
     *dp.txComp.theirs = ((compSlot + 1) % dp.txComp.entries) * dp.txComp.words;
     const size_t writesBefore = chip.writes.size();
-    CHECK(!dpStageTx(dp, out.data(), uint32_t(out.size())) && chip.writes.size() == writesBefore);
+    CHECK(!stage(dp, out.data(), uint32_t(out.size())) && chip.writes.size() == writesBefore);
     CHECK(dpReapTx(dp, io) == 1 && !dp.tx[42].busy);
     CHECK(sendOne(out.data(), uint32_t(out.size())));
     CHECK(dp.tx[42].busy && dp.freeTx == kDpTxBuffers);
@@ -951,12 +1035,12 @@ int main()
   {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
     uint32_t more = 0;
-    while (dpStageTx(dp, out.data(), uint32_t(out.size()))) ++more;
+    while (stage(dp, out.data(), uint32_t(out.size()))) ++more;
     dpFlushTx(dp, io);
     CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
     const uint32_t headBefore = dp.freeTx;
     CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
-    CHECK(!dpStageTx(dp, out.data(), uint32_t(out.size())));
+    CHECK(!stage(dp, out.data(), uint32_t(out.size())));
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
     *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
     CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
@@ -1047,6 +1131,131 @@ int main()
     CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp) && dpWaitsForRoom(dp));
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  }
+
+  // ---- shadow register routing: all runtime DP doorbells hit BAR0 shadow offsets (< 0xfe0), never UMAC R2
+  {
+    uint32_t shadow[kShadowRegisters] = {};
+    const unsigned shadowCount = shadowList(shadow, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
+    CHECK(shadowCount == kShadowPlannedCount);
+
+    struct ShadowChip {
+      Chip chip;
+      const uint32_t *map = nullptr;
+      uint32_t mapCount = 0;
+      std::vector<uint32_t> runtimeWrites;
+      bool trackRuntime = false;
+      static uint32_t read(void *ctx, uint32_t address)
+      {
+        return chipRead(&static_cast<ShadowChip *>(ctx)->chip, address);
+      }
+      static void write(void *ctx, uint32_t address, uint32_t value)
+      {
+        auto &s = *static_cast<ShadowChip *>(ctx);
+        if (s.trackRuntime) s.runtimeWrites.push_back(address);
+        if (address >= kShadowBase && address < kShadowBase + 4u * s.mapCount && ((address - kShadowBase) & 3u) == 0) {
+          const uint32_t idx = (address - kShadowBase) / 4u;
+          chipWrite(&s.chip, s.map[idx], value);
+          return;
+        }
+        chipWrite(&s.chip, address, value);
+      }
+    } sc;
+    sc.map = shadow;
+    sc.mapCount = shadowCount;
+    const ChipIo sio{&sc, &ShadowChip::read, &ShadowChip::write};
+
+    Arena sArena;
+    std::memset(window, 0, bytes);
+    arenaInit(sArena, window, 0x20000000ull, bytes);
+    HttRx sRx;
+    CHECK(httPlan(sRx, sArena, true));
+    httFill(sRx);
+    Dp sDp;
+    CHECK(dpPlan(sDp, sArena, &sRx));
+    CHECK(dpBindShadow(sDp, shadow, shadowCount) == 7);
+    for (const CeRing *r : {&sDp.tcl, &sDp.txComp, &sDp.reo, &sDp.reoExc, &sDp.rel3, &sDp.idle, &sDp.linkReturn})
+      CHECK(r->shadow >= kShadowBase && r->shadow < 0xfe0u);
+
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlockIdle - 1, [](uint32_t) {});
+    sc.trackRuntime = true;
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlockIdle, [](uint32_t) {});
+    sc.trackRuntime = false;
+    bool idleShadowHit = false;
+    for (uint32_t addr : sc.runtimeWrites)
+      if (addr == sDp.idle.shadow) idleShadowHit = true;
+    CHECK(idleShadowHit);
+    sc.runtimeWrites.clear();
+
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlocks - 1, [](uint32_t) {});
+    dpTxSetup(sDp, sio, 0, 0, 0, 0);
+
+    sc.trackRuntime = true;
+    // TX stage + flush -> TCL shadow HP
+    const auto frame = ethFrame(0x0800, 60, 0x11);
+    CHECK(dpStageTx(sDp, uint32_t(frame.size()), 0, [&](uint8_t *dst) {
+      std::memcpy(dst, frame.data(), frame.size());
+      return true;
+    }) == TxStage::sent);
+    dpFlushTx(sDp, sio);
+    // TX completion -> WBM2SW0 shadow TP
+    {
+      uint8_t *e = sDp.txComp.va;
+      put32(e, uint32_t(sDp.tx[0].bus));
+      put32(e + 4, (uint32_t(sDp.tx[0].bus >> 32) & 0xffu) | (kDpRbmSw0 << 8) | (0u << 12));
+      put32(e + 8, kDpRelSrcTqm);
+      *sDp.txComp.theirs = sDp.txComp.words;
+    }
+    CHECK(dpReapTx(sDp, sio) == 1);
+    // RX REO2SW1 -> shadow TP
+    fillRx(sRx, 0, frame, 0);
+    reoEntry(sDp, 0, sRx.refillBus[0], 0, uint32_t(frame.size()));
+    *sDp.reo.theirs = sDp.reo.words;
+    // REO exception with owned link descriptor -> SW2WBM0 shadow HP + REO2SW0 shadow TP
+    {
+      uint8_t *link = sDp.linkVa;
+      std::memset(link, 0, kDpLinkDescBytes);
+      put32(link + kDpLinkMsduAt, uint32_t(sRx.refillBus[1]));
+      put32(link + kDpLinkMsduAt + 4, (uint32_t(sRx.refillBus[1] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (1u << 12));
+      uint8_t *e = sDp.reoExc.va;
+      put32(e, uint32_t(sDp.linkBus));
+      put32(e + 4, (uint32_t(sDp.linkBus >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8));
+      put32(e + 28, kDpReoBufTypeLinkDesc);
+      *sDp.reoExc.theirs = sDp.reoExc.words;
+    }
+    // WBM2SW3 release -> shadow TP
+    {
+      uint8_t *e = sDp.rel3.va;
+      put32(e, uint32_t(sRx.refillBus[2]));
+      put32(e + 4, (uint32_t(sRx.refillBus[2] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (2u << 12));
+      put32(e + 8, kDpRelSrcRxdma);
+      *sDp.rel3.theirs = sDp.rel3.words;
+    }
+    CHECK(dpPoll(sDp, sio, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {}) == 3);
+    CHECK(sc.runtimeWrites.size() == 6);
+    for (uint32_t addr : sc.runtimeWrites) {
+      CHECK(addr >= kShadowBase && addr < 0xfe0u);
+      CHECK(addr != sDp.tcl.r2 && addr != sDp.txComp.r2 + 4 && addr != sDp.reo.r2 + 4 &&
+            addr != sDp.reoExc.r2 + 4 && addr != sDp.rel3.r2 + 4 && addr != sDp.linkReturn.r2);
+    }
+    CHECK(sc.chip.regs[sDp.tcl.r2] == sDp.tcl.words);
+    CHECK(sc.chip.regs[sDp.txComp.r2 + 4] == sDp.txComp.words);
+    CHECK(sc.chip.regs[sDp.reo.r2 + 4] == sDp.reo.words);
+    CHECK(sc.chip.regs[sDp.reoExc.r2 + 4] == sDp.reoExc.words);
+    CHECK(sc.chip.regs[sDp.rel3.r2 + 4] == sDp.rel3.words);
+    CHECK(sc.chip.regs[sDp.linkReturn.r2] == sDp.linkReturn.words);
+    CHECK(dpBindShadow(sDp, &sDp.tcl.r2, 1) == 1);
+    CHECK(sDp.tcl.shadow == kShadowBase && !sDp.reo.shadow);
+    CHECK(dpBindShadow(sDp, nullptr, 0) == 0 && sDp.shadowed == 0);
+    for (const CeRing *r : {&sDp.tcl, &sDp.txComp, &sDp.reo, &sDp.reoExc, &sDp.rel3, &sDp.idle, &sDp.linkReturn})
+      CHECK(r->shadow == 0);
+    dpFlushTx(sDp, sio);
+    CHECK(sc.runtimeWrites.back() == sDp.tcl.r2);
+    CHECK(dpBindShadow(sDp, shadow, shadowCount) == 7);
+    arenaInit(sArena, window, 0x20000000ull, bytes);
+    CHECK(httPlan(sRx, sArena, true) && dpPlan(sDp, sArena, &sRx));
+    CHECK(!sDp.shadowed && !sDp.tcl.shadow && !sDp.reo.shadow);
+    CHECK(dpBindShadow(sDp, shadow, shadowCount) == 7);
   }
 
   std::free(window);

@@ -24,60 +24,19 @@ inline const Sm8750DpDisplay::Mode *findMode(const Sm8750DpDisplay &d, uint32_t 
 
 constexpr uint32_t hertz(const Sm8750DpDisplay::Mode &m) { return (m.refresh + 0x8000) >> 16; }
 
-// Whether a flip leaves nothing to do. An output that does not run is owed nothing: when it starts, the frame of the moment is brought
-// to it. Black is not offered twice either: there is no surface a retry could hold.
+// Only a free slot or a later latch can help the same frame. A sleeping panel also
+// waits for wake, while a reconnect supplies the external display with a fresh frame.
+constexpr bool retryFlip(uint32_t output, uint32_t result)
+{
+    return result == kSm8750DpuFlipSlots || result == kSm8750DpuFlipLatch ||
+           (output == kSm8750DpuPanel && result == kSm8750DpuFlipPaused);
+}
+
+// Black leaves no surface to retain for another tick.
 constexpr bool settled(bool frame, uint32_t result)
 {
-    return !frame || result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
+    return !frame || !retryFlip(kSm8750DpuExternal, result);
 }
-
-// How plug_gated() should react when Sm8750Dp reports the active display state.
-// If a mode switch rolled back or fell back on the DP link, ReconcileMode resyncs
-// NativeGopDisplay and notifies WindowServer so surfaces match the active timing 1:1.
-enum class PlugSync : uint8_t { FirstPlug, ReconcileMode, RefreshOnly };
-
-inline PlugSync plugSync(bool plugged, const Sm8750DpDisplay &active, const Sm8750DpDisplay &incoming)
-{
-    if (!plugged) return PlugSync::FirstPlug;
-    if (!incoming.count || incoming.current >= incoming.count) return PlugSync::RefreshOnly;
-    if (!active.count || active.current >= active.count) return PlugSync::ReconcileMode;
-    if (active.count != incoming.count || active.current != incoming.current) return PlugSync::ReconcileMode;
-    for (uint32_t i = 0; i < active.count; ++i) {
-        if (active.modes[i].id != incoming.modes[i].id ||
-            !(active.modes[i].timing == incoming.modes[i].timing) ||
-            active.modes[i].refresh != incoming.modes[i].refresh)
-            return PlugSync::ReconcileMode;
-    }
-    return PlugSync::RefreshOnly;
-}
-
-// External DMA pipes cannot scale (scaleReady == false). A few consecutive
-// kSm8750DpuFlipSize refusals are expected while Sm8750Dp transitions timings,
-// but a persistent mismatch must stop retrying instead of wedging fUnfinished forever.
-struct FlipRetryGuard {
-    static constexpr uint32_t kMaxSizeRefusals = 8;
-    uint32_t sizeRefusals = 0;
-
-    void reset() { __atomic_store_n(&sizeRefusals, 0u, __ATOMIC_RELEASE); }
-
-    bool settled(bool frame, uint32_t result, bool *abandoned = nullptr)
-    {
-        if (abandoned) *abandoned = false;
-        if (gopexternal::settled(frame, result)) {
-            __atomic_store_n(&sizeRefusals, 0u, __ATOMIC_RELEASE);
-            return true;
-        }
-        if (result == kSm8750DpuFlipSize) {
-            if (__atomic_add_fetch(&sizeRefusals, 1u, __ATOMIC_ACQ_REL) >= kMaxSizeRefusals) {
-                if (abandoned) *abandoned = true;
-                return true;
-            }
-            return false;
-        }
-        __atomic_store_n(&sizeRefusals, 0u, __ATOMIC_RELEASE);
-        return false;
-    }
-};
 
 // EDID's word for the vendor's three letters.
 constexpr uint32_t vendorNumber(const char (&v)[4]) { return (v[0] & 31u) << 10 | (v[1] & 31u) << 5 | (v[2] & 31u); }

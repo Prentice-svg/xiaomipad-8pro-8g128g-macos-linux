@@ -29,6 +29,23 @@ constexpr uint64_t intf(uint32_t off) { return kMdp + kIntfBase + kIntfStride * 
 constexpr uint64_t mixer(unsigned m, uint32_t off) { return kMdp + kLmBase + kLmStride * m + off; }
 constexpr uint64_t merge3d(unsigned pair, uint32_t off) { return kMdp + kMerge3dBase[pair] + off; }
 
+// A different boot topology may already own these blocks. Refuse the external path before its first store.
+// The two- and four-pipe panel paths and their DMA4/5 cursors never need any of them.
+inline bool available(const Survey &s)
+{
+  constexpr unsigned dma = (1u << kPipe[0]) | (1u << kPipe[1]) | (1u << kCursorPipe);
+  constexpr unsigned mixers = 3u << kExternalMixer;
+  for (unsigned i = 0; i < kCtlCount; ++i) {
+    const auto &c = s.ctls[i];
+    const CtlView v = viewCtl(c);
+    if (!c.intfActive && !c.wbActive && !c.cwbActive) continue;
+    if (i == kCtl || (v.intfs & (1u << kIntf)) || (v.lms & mixers) || (v.dsc & 0x30u) ||
+        (v.merge3d & (1u << (kExternalMixer / 2))) || ((v.pipes | v.fetch) & dma))
+      return false;
+  }
+  return kExternal;
+}
+
 // first: the board's even mixer, whose neighbour is the other half of a wide picture.
 struct Layout {
   Sm8750DpuTiming timing{};
@@ -154,6 +171,7 @@ bool disconnect(Hw &hw, const Layout &l, uint32_t timeoutMs)
   hw.wr(ctl(kCtlSwReset), 1);
   bool reset = false;
   for (uint32_t us = 0; !(reset = !(hw.rd(ctl(kCtlSwReset)) & 1u)) && us < 2000; us += 50) hw.delayUs(50);
+  if (!stopped || !reset) return false;
   clearMixers(hw, l);
   hw.wr(ctl(kCtlLayerActive), 0);
   hw.wr(ctl(kCtlFetchActive), 0);

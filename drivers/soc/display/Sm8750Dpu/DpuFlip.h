@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sm8750Dpu B1b: zero-copy scanout (docs/drivers/dpu.md sections 4.2 and 8). The pipes the boot loader left scanning the boot
 // framebuffer (the B1a survey's path) are pointed at another buffer by their source address and stride alone, with one CTL flush; the
-// hardware latches the new values at the next frame start (video mode: no START) and CTL_FLUSH reads back 0 for the pipes' bits once
-// it did. Below 4 GiB nothing of XNU's: a surface is reached through the DPU's SMMU bank (DpuSmmu.h).
+// hardware latches the new values at the next frame start and CTL_FLUSH reads back 0 for the pipes' bits once it did. A video-mode
+// panel's frames start by themselves. Below 4 GiB nothing of XNU's: a surface is reached
+// through the DPU's SMMU bank (DpuSmmu.h).
 //
 // Portable (host tests in tests/dpu_flip_host.cpp): the hardware is an Hw object (the kernel's is in DpuFlip.cpp):
 //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v); void barrier()   MDSS/DPU registers (physical addresses)
 //   uint32_t smmuRd(uint32_t off); void smmuWr(uint32_t off, uint32_t v)        the apps SMMU (offsets from kSmmu)
 //   uint64_t nowUs(); void delayUs(uint32_t); void sleepMs(uint32_t)
+//   void withIntrLock(fn), withTlbLock(fn)         TOP's enables with the interrupt handler, the bank's TLB with the other output
 //   void vsyncArm(); bool waitVsync(uint32_t us)   the vsync wake-up (true: the interrupt woke it; polled: false after ~1 ms)
 //   void attachIrq()                                the MDSS SPI's handler (serviceIrq), once, after setup() found the line low
 //   bool irqLive(); void irqMiss(); void irqDelivered(); uint32_t takeIrqBits()   the SPI's state, the status bits its handler cleared
@@ -40,11 +42,11 @@
 #endif
 #include "DpuClean.h"
 #include "DpuCursor.h"
+#include "DpuOutput.h"
 #include "DpuSmmu.h"
 #include "DpuCadence.h"
 #include "DpuScale.h"
 #include "DpuUbwc.h"
-#include "DpuOutput.h"
 #include "Sm8750DpuFlipClient.h"
 
 namespace sm8750dpu {
@@ -53,7 +55,6 @@ namespace flip {
 // ------------------------------------------------------------------------------------------------------------------ facts
 // TOP0 interrupts (msm dpu_hw_interrupts: INTR_EN +0x10, INTR_STATUS +0x14, INTR_CLEAR +0x18; the status latches whether or not the
 // bit is enabled, msm clears every set bit and masks by the enable afterwards): INTF1 vsync 27, underruns INTF1 26 / INTF2 28.
-constexpr uint32_t kTopIntrClear = 0x018;
 constexpr uint32_t kVsyncIntf1 = 1u << 27, kUnderrunBits = 1u << 26 | 1u << 28;
 // MDSS HW_INTR_STATUS bit 0: the DPU (its hwirq 0); the MDSS line is GIC SPI 83, level high (DT display-subsystem@ae00000).
 constexpr uint32_t kMdssIntrMdp = 1u << 0;
@@ -65,17 +66,13 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 // Linux drm/msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS (dpu_encoder_phys_vid_wait_for_tx_complete).
 constexpr uint32_t kLatchTimeoutMs = 84;
 
-// The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
-// stray (the caller's storm guard counts it).
-template <class Rd, class Wr>
-uint32_t serviceIrq(Rd rd, Wr wr)
-{
-  if (!(rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return 0;
-  const uint32_t mine = rd(kMdp + kTopIntrStatus) & rd(kMdp + kTopIntrEn);
-  if (mine) wr(kMdp + kTopIntrClear, mine);
-  return mine;
-}
+constexpr uint32_t kTopIntrClear = 0x018;
+template <class Rd> uint32_t intrStatus(Rd rd) { return rd(kMdp + kTopIntrStatus); }
+template <class Rd> uint32_t intrEnabled(Rd rd) { return rd(kMdp + kTopIntrEn); }
+template <class Wr> void intrEnable(Wr wr, uint32_t v) { wr(kMdp + kTopIntrEn, v); }
+template <class Wr> void intrClear(Wr wr, uint32_t v) { wr(kMdp + kTopIntrClear, v); }
 
+// The outputs a Flipper drives: the panel, on the path the boot loader left, and the external one, on a path of our own (DpuOutput.h).
 struct PanelOutput {
   static constexpr bool kPanel = true;
   static constexpr unsigned kIndex = 0, kIntf = 1;
@@ -88,15 +85,27 @@ struct ExternalOutput {
   static constexpr uint32_t kVsync = 1u << kIntrIntfVsync[kIntf], kUnderrun = 1u << kIntrIntfUnderrun[kIntf];
   static constexpr const smmu::Pool &kSurfaces = smmu::kExternalSurfaces, &kCursors = smmu::kExternalCursors;
 };
+// What they share: the translation of the display's stream, and TOP's enables, one word with a part from each.
 struct Shared {
   bool smmuOn = false;
-  smmu::BankPlan plan{};
-  smmu::BankRegs found{};
-  smmu::Tables tables{};
+  smmu::BankPlan plan;
+  smmu::BankRegs found;
+  smmu::Tables tables;
   uint64_t guardPa = 0;
   uint32_t enabled[2] = {0, 0};
-  uint64_t smmuFaults[2] = {0, 0};
+  uint64_t smmuFaults[2] = {0, 0};   // seen in each output's windows (the frame stayed)
 };
+
+// The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
+// stray (the caller's storm guard counts it).
+template <class Rd, class Wr>
+uint32_t serviceIrq(Rd rd, Wr wr)
+{
+  if (!(rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return 0;
+  const uint32_t mine = intrStatus(rd) & intrEnabled(rd);
+  if (mine) intrClear(wr, mine);
+  return mine;
+}
 
 // --------------------------------------------------------------------------------------------------------------- the path
 // One pipe of the boot framebuffer's path, as found (what the revert writes back) and where each of its rects starts in it.
@@ -113,9 +122,8 @@ struct FlipPath {
   unsigned count = 0;         // pipes
   PipeState pipe[4];
   unsigned rects = 0;
-  bool alpha = false;
-  uint32_t clear = 0;         // a rect's format uses per-pixel alpha: cleared while a surface is shown
-  bool counter = false;       // INTF1's frame counter runs
+  uint32_t clear = 0;         // the format's bits a surface goes without: the boot picture's per-pixel alpha, or the fill of an empty output
+  bool counter = false;       // INTF1's frame counter moves with every latch
   uint64_t ctlPa() const { return kMdp + kCtlBase + kCtlStride * unsigned(ctl); }
   uint64_t flushPa() const { return ctlPa() + kCtlFlush; }
 };
@@ -128,7 +136,7 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
   }
   const Path p = viewPath(s);
   f.ctl = p.ctl;
-  f.alpha = p.alpha;
+  f.clear = p.alpha ? kFormatAlphaEnable : 0;
   f.counter = viewIntf(s.intfs[1]).frameCounter;
   if (p.ctl < 0) f.why = "no CTL drives INTF1/INTF2";
   else if (!p.view.video) f.why = "the CTL is in command mode (a flip there needs START)";
@@ -197,26 +205,27 @@ inline bool sameTarget(const Target &a, const Target &b)
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
 // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
-// it, an odd surface is copied instead. Only plain 'BGRA' is taken: an '&BGA' frame (27.3's WindowServer framebuffers) arrives here
-// already normalized by its producer (NativeGopDisplay: plane 0's offset, rows and flags as 'BGRA'),
-// since this driver has no plane accessors to repair a top-level layout itself.
+// it, an odd surface is copied instead. NativeGopDisplay normalizes '&BGA' as 'BGRA' before handing it over. Plane 0's flags
+// distinguish ten-bit UBWC from plain BGRA8 rows even when there was a second plane of metadata.
 struct Need {
   uint32_t result = kSm8750DpuFlipShown;
   uint64_t bytes = 0;         // from the offset: the last row's end
 };
-inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t targetW, uint32_t targetH, uint64_t slotBytes)
+inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t outputWidth = kPanelWidth, uint32_t outputHeight = kPanelHeight,
+                         uint32_t slotBytes = smmu::kSurfaces.slotBytes)
 {
   Need n;
   if (r.size < sizeof(Sm8750DpuFlipRequest) || r.version != kSm8750DpuFlipVersion) {
     n.result = kSm8750DpuFlipVersionMismatch;
     return n;
   }
-  const uint32_t w = r.sourceWidth ? r.sourceWidth : targetW, h = r.sourceHeight ? r.sourceHeight : targetH;
+  const uint32_t w = r.sourceWidth ? r.sourceWidth : outputWidth, h = r.sourceHeight ? r.sourceHeight : outputHeight;
   if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
   else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
   else if (!w || !h || w > 8192 || h > 8192 || !scale::cropFits(r.sourceX, r.sourceY, w, h) ||
            uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
   else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kSm8750DpuFlipStride;
+  else if (r.flagsBytes && !r.flagsRowBytes) n.result = kSm8750DpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kSm8750DpuFlipAlign;
   if (n.result != kSm8750DpuFlipShown) return n;
   n.bytes = (uint64_t(r.sourceY) + h - 1) * r.rowBytes + (uint64_t(r.sourceX) + w) * 4;
@@ -266,7 +275,22 @@ struct Config {
   uint32_t cadenceS = 0;      // sm8750-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
 };
 
-enum class State : uint8_t { off, ready, failed };
+enum class State : uint8_t { off, ready, failed, quarantined };
+
+// Take the wakeup once under the external lock. The owner rechecks state
+// on its thread, so even a wakeup racing a stop and restart is harmless.
+struct ExternalRecovery {
+  void (*kick)() = nullptr;
+
+  template <class Unlock>
+  void finish(State state, Unlock unlock)
+  {
+    auto wake = state == State::quarantined ? kick : nullptr;
+    if (wake) kick = nullptr;
+    unlock();
+    if (wake) wake();
+  }
+};
 
 struct Latch {
   bool ok = false;
@@ -275,8 +299,8 @@ struct Latch {
   uint64_t latchTimeAbs = 0, latchSeq = 0;
 };
 
-// DRM-style vblank off delay for INTF1 vsync IRQ (kVsyncIntf1): keep the IRQ armed across active swaps
-// and turn it off after `idleLeft` consecutive vsync interrupts with no flip in flight or new activity.
+// Whether anything is going on: the vsync interrupt stays on across active swaps and goes off after `idleLeft` consecutive ones with no
+// flip in flight or new activity. Off, the panel's picture is still (Flipper::still).
 struct VblankGate {
   bool flipBusy = false;
   uint32_t idleLeft = 0;
@@ -305,6 +329,11 @@ struct VblankGate {
     const bool turnOn = !enabled && wanted();
     if (turnOn) enabled = true;
     return turnOn;
+  }
+  // Input precedes the first flip of a gesture. A display disable clears the keep-alive window.
+  bool expectInput(uint32_t keepFrames)
+  {
+    return keepFrames && activity(kSm8750DpuVsyncOffFrames);
   }
   bool onVsyncIrq()
   {
@@ -350,7 +379,6 @@ struct Stats {
   uint64_t latchTimeouts = 0;   // flushes that did not latch within the timeout (that frame refused, the next one flips)
   uint64_t lateLatches = 0;     // ... of which the hardware latched later, found by settle()
   uint64_t underruns = 0;       // underrun events seen at a latch or by the watch (the frame stayed)
-  uint64_t smmuFaults = 0;      // SMMU faults seen there (the frame stayed)
   uint64_t refused[kSm8750DpuFlipResults] = {};
   uint64_t windowStartUs = 0, windowFlips = 0, windowRefused = 0;
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, cleanCheckUs = 0;
@@ -381,24 +409,26 @@ struct Stats {
 template <class Hw, class Out = PanelOutput>
 class Flipper {
  public:
-  constexpr Flipper(Hw &h, Shared &s) : hw(h), shared(s) {}
+  constexpr Flipper(Hw &h, Shared &s) : hw(h), shared(s) {}   // constant-initialized as a kernel global: no static constructor
 
   Hw &hw;
   Shared &shared;
   Config cfg;
   FlipPath path;
   State state = State::off;
+  bool disconnected = false;   // an external stop can still owe the bank a TLBI
   uint32_t width = Out::kPanel ? kPanelWidth : 0, height = Out::kPanel ? kPanelHeight : 0;
   smmu::Slots slots;
   smmu::CursorSlots cursorSlots;
   scale::Saved scaling[4];
-  bool scaleReady = false;
+  bool scaleReady = false, scaleFault = false;
   ubwc::PlainRows plainRows[4];
   bool ubwcReady = false;
   bool cursorReady = false;
   cursor::PipeDefaults cursorDefaults{};
   cursor::Plane plane = Out::kPanel ? cursor::kPanelPlane : cursor::Plane{};
-  output::Layout layout{};
+  output::Layout layout;      // the external output's
+  unsigned panelHz = kModes[kBootModeIndex].hz;
   Target current;             // what the pipes fetch (latched)
   Target programmed;          // shadow register state, including a flush that has not latched
   bool programmedValid = false;
@@ -407,15 +437,10 @@ class Flipper {
   bool cursorProgrammedValid = false;
   bool unlatched = false;     // programmed was flushed but has not been seen to latch (a latch timeout)
   uint32_t pendingFlushMask = 0;
-  unsigned mode = kBootModeIndex;
-  unsigned panelHz = kModes[kBootModeIndex].hz;
-  uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
+  uint32_t intrEn = 0;        // this output's part of TOP INTR_EN
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   VblankGate vblank;
   uint32_t vblankKeepFrames = 0;
-  bool stretches = false;
-  bool stretched = false;
-  bool leaving = false;
   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
   uint32_t foundIntrEn = 0;
   uint32_t mdssBefore = 0;    // MDSS HW_INTR_STATUS after the DPU's enables went off: another block holds the line when not 0
@@ -425,7 +450,7 @@ class Flipper {
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
   uint64_t cursorBackingBytes[smmu::kCursorSlots] = {};
-  uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (kSlotPages * 8 bytes: not in the kext's __DATA)
+  uint64_t *pages = nullptr;   // a surface window's entries, the caller's (8 bytes each: not in the kext's __DATA)
 
   void invalidateCleanEpochs()
   {
@@ -438,66 +463,29 @@ class Flipper {
   }
 
   // --------------------------------------------------------------------------------------------- the interrupt enables
+  uint32_t irqStatus() { return intrStatus([this](uint64_t pa) { return hw.rd(pa); }); }
+  void irqEnable(uint32_t v)
+  {
+    shared.enabled[Out::kIndex] = v;
+    intrEnable([this](uint64_t pa, uint32_t w) { hw.wr(pa, w); }, shared.enabled[0] | shared.enabled[1]);
+  }
+  void irqClear(uint32_t v) { intrClear([this](uint64_t pa, uint32_t w) { hw.wr(pa, w); }, v); }
   void writeEn(uint32_t v)
   {
     hw.withIntrLock([&] {
       intrEn = v;
-      shared.enabled[Out::kIndex] = v;
-      hw.wr(kMdp + kTopIntrEn, shared.enabled[0] | shared.enabled[1]);
+      irqEnable(v);
       hw.barrier();
     });
   }
-  void stretch(bool on)
-  {
-    if constexpr (Out::kPanel) {
-      for (unsigned i = 1; i <= 2; ++i)
-        hw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrControl, on ? 1u : 0u);
-      hw.barrier();
-      leaving = false;
-      __atomic_store_n(&stretched, on, __ATOMIC_RELEASE);
-    }
-  }
-  void still(bool on)
-  {
-    if constexpr (Out::kPanel) {
-      if (on && stretches) stretch(true);
-      else leaving = stretched;
-    }
-  }
-  bool frameStarted()
-  {
-    if constexpr (Out::kPanel) {
-      if (leaving) stretch(false);
-    }
-    if (!vblank.onVsyncIrq()) return false;
-    still(true);
-    return true;
-  }
-  void hold()
-  {
-    if constexpr (Out::kPanel) {
-      hw.withIntrLock([&] {
-        stretch(false);
-        if (vblank.beginFlip(vblankKeepFrames)) {
-          hw.wr(kMdp + kTopIntrClear, Out::kVsync);
-          intrEn |= Out::kVsync;
-          shared.enabled[Out::kIndex] = intrEn;
-          hw.wr(kMdp + kTopIntrEn, shared.enabled[0] | shared.enabled[1]);
-          hw.barrier();
-        }
-      });
-    }
-  }
   void vsyncOn()
   {
-    hw.vsyncArm();
+    hw.vsyncArm();   // first: an interrupt right after the enable already counts
     hw.withIntrLock([&] {
-      still(false);
       if (vblank.beginFlip(vblankKeepFrames)) {
-        hw.wr(kMdp + kTopIntrClear, Out::kVsync);
+        irqClear(Out::kVsync);
         intrEn |= Out::kVsync;
-        shared.enabled[Out::kIndex] = intrEn;
-        hw.wr(kMdp + kTopIntrEn, shared.enabled[0] | shared.enabled[1]);
+        irqEnable(intrEn);
         hw.barrier();
       }
     });
@@ -507,87 +495,64 @@ class Flipper {
     hw.withIntrLock([&] {
       if (vblank.endFlip()) {
         intrEn &= ~Out::kVsync;
-        shared.enabled[Out::kIndex] = intrEn;
-        hw.wr(kMdp + kTopIntrEn, shared.enabled[0] | shared.enabled[1]);
-        hw.wr(kMdp + kTopIntrClear, Out::kVsync);
+        irqEnable(intrEn);
+        irqClear(Out::kVsync);
         hw.barrier();
-        still(true);
       }
     });
   }
+  bool frameStarted() { return vblank.onVsyncIrq(); }
   // Underrun bits since the last call (the raw status, and what the handler cleared), cleared.
   uint32_t underruns()
   {
-    const uint32_t bits = (hw.rd(kMdp + kTopIntrStatus) | hw.takeIrqBits()) & Out::kUnderrun;
+    const uint32_t bits = (irqStatus() | hw.takeIrqBits()) & Out::kUnderrun;
     if (bits) {
       ++st.cleanUnderruns;
-      hw.wr(kMdp + kTopIntrClear, bits);
+      irqClear(bits);
     }
     return bits;
   }
+  uint32_t refresh() const   // Hz
+  {
+    if constexpr (Out::kPanel) return panelHz ? panelHz : kModes[kBootModeIndex].hz;
+    const auto &t = layout.timing;
+    const uint32_t hz = t.pixelKhz ? uint32_t(uint64_t(t.pixelKhz) * 1000 / t.htotal() / t.vtotal()) : 0;
+    return hz ? hz : 1;
+  }
+  // One frame rounded up to ms, plus 1 ms for waitVsync()'s step: a vsync always falls into it.
+  uint32_t latchSliceUs() const
+  {
+    const uint32_t hz = refresh();
+    return ((1000 + hz - 1) / hz + 1) * 1000;
+  }
   uint32_t fsr() { return shared.smmuOn ? hw.smmuRd(shared.plan.cb + smmu::kFsr) : 0; }
-  uint32_t frames() { return hw.rd(kMdp + kIntfBase + kIntfStride * Out::kIntf + kIntfFrameCount); }
+  uint32_t frames()
+  {
+    return hw.rd(kMdp + kIntfBase + kIntfStride * Out::kIntf + kIntfFrameCount);
+  }
 
   // ------------------------------------------------------------------------------------------------- program and latch
   // Vertical downscaling raises the per-pipe clock floor by src_h / dst_h (Linux dpu_plane.c _dpu_plane_calc_clk and
   // dpu_core_perf.c dpu_core_perf_adjusted_mode_clk, clk_inefficiency_factor = 105 in catalog/dpu_12_0_sm8750.h).
-  // On Piano (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
-  // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
-  // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
-  bool externalSubrect(uint32_t sw, uint32_t sh) const
-  {
-    if constexpr (Out::kPanel) return false;
-    if (!sw || !sh || sw > width || sh > height) return false;
-    if (path.count == 1) return true;
-    const uint32_t part = width / path.count, dstX = (width - sw) / 2;
-    return dstX < part && dstX + sw > part;
-  }
-
+  // Piano at 120 Hz: 1600 * 2310 * 120 = 443.52 MHz per pipe (half for 4x800). With 5% overhead,
+  // 250% and 225% upscaling and 175% downscaling stay below 575 MHz. At 150% (4266x2848), the
+  // 2848/2136 factor needs 591.36 MHz raw, 620.93 MHz adjusted on 2x1600 at nominal 120 Hz.
+  // At the measured BOE 120.876 Hz this rises to 595.68 MHz raw, 625.46 MHz adjusted. Verify DISP_CC_MDSS_MDP_CLK on device.
   void programBase(const Target &t)
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
     const bool compressed = t.flagsStride != 0;
     const bool layoutChanged = ubwcReady && (!programmedValid || compressed != (programmed.flagsStride != 0));
-    const uint32_t effW = !Out::kPanel ? (t.surface ? t.sourceWidth : width) : kPanelWidth;
-    const uint32_t effH = !Out::kPanel ? (t.surface ? t.sourceHeight : height) : kPanelHeight;
-    const uint32_t effSX = !Out::kPanel ? (t.surface ? t.sourceX : 0) : 0;
-    const uint32_t effSY = !Out::kPanel ? (t.surface ? t.sourceY : 0) : 0;
-    const uint32_t prevW = !Out::kPanel ? (programmed.surface ? programmed.sourceWidth : width) : kPanelWidth;
-    const uint32_t prevH = !Out::kPanel ? (programmed.surface ? programmed.sourceHeight : height) : kPanelHeight;
-    const uint32_t prevSX = !Out::kPanel ? (programmed.surface ? programmed.sourceX : 0) : 0;
-    const uint32_t prevSY = !Out::kPanel ? (programmed.surface ? programmed.sourceY : 0) : 0;
-    const bool extRectChanged = !Out::kPanel && (!programmedValid || effW != prevW || effH != prevH || effSX != prevSX || effSY != prevSY);
     if (layoutChanged && compressed)
       for (const ubwc::Word &w : ubwc::kMdssWords) hw.wr(kMdss + w.offset, w.value);
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
-      if (scaleReady && scaleChanged) {
-        if (isScaled(t)) {
-          const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
-                                              t.sourceX, t.sourceY);
-          // Read back what the scaler holds, so a log shows whether the table and filter landed.
-          if (i == 0 && row < scale::kSepLuts)
-            hw.note("QSEED %ux%u: table %u, op mode %08x, LUT ctrl %08x, LUT words 0/16/32 %08x %08x %08x", t.sourceWidth,
-                    t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
-                    hw.rd(b + 0xb40), hw.rd(b + 0xb80));
-        } else
+      if (scaleChanged && (scaleReady || (scaleFault && isScaled(programmed)))) {
+        if (isScaled(t))
+          scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+        else
           scale::restore(hw, b, scaling[i]);
-      }
-      if (extRectChanged) {
-        const uint32_t part = width / path.count;
-        const uint32_t dstX = (width - effW) / 2, dstY = (height - effH) / 2;
-        const uint32_t mL = i * part, mR = mL + part;
-        const uint32_t x0 = dstX > mL ? dstX : mL;
-        const uint32_t x1 = dstX + effW < mR ? dstX + effW : mR;
-        const uint32_t swPart = x1 - x0;
-        const uint32_t size = (effH << 16) | swPart;
-        const uint32_t srcX = effSX + (x0 - dstX);
-        for (uint32_t ext : cursor::kPixExt) hw.wr(b + ext + 8, size);
-        hw.wr(b + kSrcSize, size);
-        hw.wr(b + kSrcXy, (effSY << 16) | srcX);
-        hw.wr(b + kOutSize, size);
-        hw.wr(b + kOutXy, (dstY << 16) | x0);
       }
       if (layoutChanged) {
         if (compressed)
@@ -605,11 +570,10 @@ class Flipper {
       hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
       if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
       hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
-      const uint32_t clearBits = t.surface ? (path.alpha ? kFormatAlphaEnable : path.clear) : 0u;
-      const uint32_t setBits = !t.surface && !Out::kPanel ? path.clear : 0u;
-      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clearBits | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc
-                                       : (ps.format[0] & ~clearBits) | setBits);
-      if (ps.multirect) hw.wr(b + kSrcFormatRec1, (ps.format[1] & ~clearBits) | setBits);
+      const uint32_t clear = t.surface ? path.clear : 0;
+      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clear | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc | ubwc::kFormatTenBit
+                                      : ps.format[0] & ~clear);
+      if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
     }
     // Follow staged values, not current: rollback must restore a failed flush too.
     programmed = t;
@@ -622,17 +586,9 @@ class Flipper {
     hw.wr(path.flushPa(), path.flushMask);
     hw.barrier();
   }
-  // Re-evaluate on each wait. Piano uses the surveyed bonded timing and
-  // does not program the other board's idle-frame stretching mode.
-  uint32_t latchSliceUs() const
-  {
-    const unsigned hz = panelHz ? panelHz : kModes[kBootModeIndex].hz;
-    return ((1000 + hz - 1) / hz + 1) * 1000;
-  }
   Latch waitLatch(uint64_t beforeSeq = 0, uint32_t waitMask = 0)
   {
     Latch l;
-    // Cover earlier timeouts too, including a cursor hide when returning to the boot framebuffer.
     const uint32_t mask = (waitMask ? waitMask : path.flushMask) | pendingFlushMask;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
     for (;;) {
@@ -658,7 +614,7 @@ class Flipper {
       if (woke) {
         ++l.irqs;
         hw.irqDelivered();
-      } else if (live && hw.nowUs() - before >= slice && (hw.rd(kMdp + kTopIntrStatus) & intrEn & Out::kVsync)) {
+      } else if (live && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync)) {
         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
       }
     }
@@ -687,7 +643,8 @@ class Flipper {
     hw.barrier();
     hw.wr(path.flushPa(), mask);
     hw.barrier();
-    Latch l = waitLatch(beforeSeq, mask);
+    // A new base may be covering a cursor hide that has yet to latch.
+    Latch l = waitLatch(beforeSeq, mask | pendingFlushMask);
     l.waited = true;
     vsyncOff();
     if (l.ok) {
@@ -730,6 +687,23 @@ class Flipper {
     pendingFlushMask = 0;
     if (programmedValid) current = programmed;
     if (slots.pending >= 0) {
+      // Even a bad scaled latch owns the new slot until a native frame
+      // replaces it. Never restore 1:1 geometry over the smaller mapping.
+      if (scaleReady && isScaled(current)) {
+        for (unsigned i = 0; i < path.count; ++i) {
+          const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+          scale::Readback<Hw> check{hw, b};
+          scale::program(check, b, scaling[i], current.sourceWidth, current.sourceHeight,
+                         kPanelWidth, kPanelHeight, current.sourceX, current.sourceY);
+          if (check.mismatch) {
+            hw.note("QSEED pipe %u readback +%#x differs by %#x, require native scanout",
+                    path.pipe[i].pipe, check.offset, check.mismatch);
+            scaleFault = true;
+            scaleReady = false;
+            break;
+          }
+        }
+      }
       slots.shown = programmed.surface ? slots.pending : -1;
       slots.pending = -1;
     } else if (programmedValid && !programmed.surface) {
@@ -749,17 +723,27 @@ class Flipper {
     if (++st.underruns <= 8 || st.underruns % 1000 == 0)
       hw.note("underrun %08x %s (%llu so far): reported, the frame stays", bits, where, (unsigned long long)st.underruns);
   }
-  // Linux arm_smmu_context_fault: told, cleared, the frame stays; the bank goes on translating (DpuSmmu.h HUPCF).
+  uint64_t smmuFaults() const { return __atomic_load_n(&shared.smmuFaults[Out::kIndex], __ATOMIC_RELAXED); }
+  // Linux arm_smmu_context_fault: told, cleared, the frame stays; the bank goes on translating (DpuSmmu.h HUPCF). The outputs share the
+  // bank and its syndrome: the address says whose it was, whoever finds it.
   void noteSmmuFault(const char *where)
   {
-    const uint32_t f = fsr();
+    if (!(fsr() & smmu::kFsrFaults)) return;
+    uint32_t f = 0, lo = 0, hi = 0, syndrome = 0;
+    hw.withTlbLock([&] {
+      SmmuIo io{hw};
+      f = fsr();
+      lo = io.rd(shared.plan.cb + smmu::kFarLo);
+      hi = io.rd(shared.plan.cb + smmu::kFarHi);
+      syndrome = io.rd(shared.plan.cb + smmu::kFsynr0);
+      smmu::clearFault(io, shared.plan.cb);
+    });
     if (!(f & smmu::kFsrFaults)) return;
-    if (++st.smmuFaults <= 8 || st.smmuFaults % 1000 == 0)
-      hw.note("SMMU fault %s: fsr %08x far %08x%08x fsynr0 %08x (%llu so far): cleared, the frame stays", where, f,
-              hw.smmuRd(shared.plan.cb + smmu::kFarHi), hw.smmuRd(shared.plan.cb + smmu::kFarLo), hw.smmuRd(shared.plan.cb + smmu::kFsynr0),
-              (unsigned long long)st.smmuFaults);
-    SmmuIo io{hw};
-    smmu::clearFault(io, shared.plan.cb);
+    const bool external = !hi && lo >= smmu::kExternalSurfaces.base && lo < smmu::kExternalCursors.end();
+    const uint64_t count = __atomic_add_fetch(&shared.smmuFaults[external], 1, __ATOMIC_RELAXED);
+    if (count <= 8 || count % 1000 == 0)
+      hw.note("SMMU fault %s%s: fsr %08x far %08x%08x fsynr0 %08x (%llu so far): cleared, the frame stays", where,
+              external == Out::kPanel ? ", in the other output's window" : "", f, hi, lo, syndrome, (unsigned long long)count);
   }
   // The decoder's: flags or tiles it could not read. The picture is wrong where they are.
   void noteDecodeErrors()
@@ -791,15 +775,14 @@ class Flipper {
   {
     programmedValid = false;
     path = flipPath(s, cfg.flush);
-    // Firmware owns the bonded panel timing at boot. An unrecognized survey uses the board's boot mode.
-    const int matched = matchMode(viewDsi(s.dsi[0]), true);
-    mode = matched < 0 ? kBootModeIndex : unsigned(matched);
-    panelHz = kModes[mode].hz;
+    // Firmware owns the bonded panel timing. An unrecognized survey uses the board's boot mode.
+    const int mode = matchMode(viewDsi(s.dsi[0]), true);
+    panelHz = kModes[mode < 0 ? kBootModeIndex : unsigned(mode)].hz;
     if (!path.ok) {
       hw.note("B1b: not flippable: %s", path.why);
       return false;
     }
-    scaleReady = path.count > 0;
+    scaleReady = !scaleFault && path.count > 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
       scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
@@ -813,24 +796,25 @@ class Flipper {
     }
     programmed = Target{};   // the boot framebuffer, as the survey found it
     programmedValid = true;
-    hw.note("QSEED full-panel scaling: %s; compressed surfaces: %s (MDSS UBWC words were %08x %08x %08x)", scaleReady ? "ready" : "unsupported boot geometry",
-            ubwcReady ? "ready" : "unsupported boot geometry", hw.rd(kMdss + ubwc::kMdssWords[0].offset), hw.rd(kMdss + ubwc::kMdssWords[1].offset),
+    hw.note("QSEED full-panel scaling: %s (%u pipes); compressed surfaces: %s (MDSS UBWC words were %08x %08x %08x)",
+            scaleReady ? "ready" : "unsupported boot geometry", path.count, ubwcReady ? "ready" : "unsupported boot geometry",
+            hw.rd(kMdss + ubwc::kMdssWords[0].offset), hw.rd(kMdss + ubwc::kMdssWords[1].offset),
             hw.rd(kMdss + ubwc::kMdssWords[2].offset));
     cursorReady = cursor::capable(s, path.ctl, &cursorDefaults);
     cursorCurrent = {};
     cursorProgrammed = {};
     cursorProgrammedValid = cursorReady;
-    hw.note("hardware cursor (DMA4+DMA5): %s", cursorReady ? "ready" : "unsupported topology");
+    hw.note(kPanelLinks == 2 ? "hardware cursor (DMA4+DMA5): %s" : "hardware cursor (DMA4): %s", cursorReady ? "ready" : "unsupported topology");
     foundIntrEn = hw.rd(kMdp + kTopIntrEn);
     writeEn(0);
-    hw.wr(kMdp + kTopIntrClear, 0xffffffffu);
+    irqClear(0xffffffffu);
     hw.barrier();
     mdssBefore = hw.rd(kMdss + kMdssIntrStatus);
     const uint32_t f0 = frames();
     hw.sleepMs(20);
-    const uint32_t status = hw.rd(kMdp + kTopIntrStatus), f1 = frames();
+    const uint32_t status = irqStatus(), f1 = frames();
     rawLatch = (status & Out::kVsync) != 0;
-    hw.wr(kMdp + kTopIntrClear, status);
+    irqClear(status);
     baseEn = rawLatch ? 0 : Out::kUnderrun;
     if (baseEn) writeEn(baseEn);
     char list[64];
@@ -841,7 +825,7 @@ class Flipper {
                            path.pipe[i].multirect ? " (2 rects)" : ""));
     hw.note("B1b: path %s, ctl%d flush %08x%s, alpha %s; dpu intr en was %08x (now %08x), status in 20 ms %08x (vsync %s with its "
             "enable off, underrun %s), mdss status %08x%s; intf1 frames %u -> %u%s",
-            list, path.ctl, path.flushMask, cfg.flush ? " (sm8750-dpu-flush)" : "", path.alpha ? "on: cleared while a surface is shown" : "off",
+            list, path.ctl, path.flushMask, cfg.flush ? " (sm8750-dpu-flush)" : "", path.clear ? "on: cleared while a surface is shown" : "off",
             foundIntrEn, intrEn, status, rawLatch ? "latches" : "does NOT latch (underruns enabled to latch)",
             (status & Out::kUnderrun) ? "SET" : "clear", mdssBefore, mdssBefore ? " (another block holds the line: no interrupt)" : "",
             f0, f1, path.counter ? "" : " (counter off)");
@@ -899,42 +883,43 @@ class Flipper {
   bool smmuStart(const SmmuSurvey &m, bool identityVerified)
   {
     SmmuIo io{hw};
+    auto &[on, plan, found, tables, guardPa, enabled, faults] = shared;
     const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
-    shared.plan = smmu::planBank(m, idr0, idr2, identityVerified);
-    if (!shared.plan.ok) {
-      hw.note("smmu: not taken: %s (route %s)", shared.plan.why, routeName(shared.plan.route));
+    plan = smmu::planBank(m, idr0, idr2, identityVerified);
+    if (!plan.ok) {
+      hw.note("smmu: not taken: %s (route %s)", plan.why, routeName(plan.route));
       return false;
     }
-    shared.tables.stage = shared.plan.stage;
-    if (!hw.allocTables(&shared.tables.cpu, &shared.tables.pa) || !hw.allocGuard(&shared.guardPa)) {
+    tables.stage = plan.stage;
+    if (!hw.allocTables(&tables.cpu, &tables.pa) || !hw.allocGuard(&guardPa)) {
       hw.note("smmu: no memory for the tables (%u pages, physically contiguous) or the guard page", smmu::kTablePages);
       return false;
     }
-    smmu::buildTables(shared.tables, [&](const void *p, size_t n) { hw.clean(p, n); });
-    const Walk splash = smmu::lookup(shared.tables, uint32_t(kSplash)), end = smmu::lookup(shared.tables, uint32_t(kSplash + kSplashBytes - 4));
-    const Walk window = smmu::lookup(shared.tables, Out::kSurfaces.iova(0)), low = smmu::lookup(shared.tables, 0x1000);
+    smmu::buildTables(tables, [&](const void *p, size_t n) { hw.clean(p, n); });
+    const Walk splash = smmu::lookup(tables, uint32_t(kSplash)), end = smmu::lookup(tables, uint32_t(kSplash + kSplashBytes - 4));
+    const Walk window = smmu::lookup(tables, smmu::kSurfaces.base), low = smmu::lookup(tables, 0x1000);
     if (!splash.ok || splash.pa != kSplash || !end.ok || end.pa != kSplash + kSplashBytes - 4 || window.ok || low.ok) {
       hw.note("smmu: our own table does not translate as built: not taken");
       return false;
     }
-    shared.found = smmu::readBank(io, shared.plan.cb);
-    if ((shared.found.sctlr & smmu::kSctlrM) != (route(m) == Route::bankOn ? smmu::kSctlrM : 0u)) {
-      hw.note("smmu: bank %u's SCTLR changed since the survey (now %08x): not taken", shared.plan.bank, shared.found.sctlr);
+    found = smmu::readBank(io, plan.cb);
+    if ((found.sctlr & smmu::kSctlrM) != (route(m) == Route::bankOn ? smmu::kSctlrM : 0u)) {
+      hw.note("smmu: bank %u's SCTLR changed since the survey (now %08x): not taken", plan.bank, found.sctlr);
       return false;
     }
-    hw.note("smmu: bank %u (group %u, %s, cbar %08x cba2r %08x) as shared.found: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; idr0 %08x "
+    hw.note("smmu: bank %u (group %u, %s, cbar %08x cba2r %08x) as found: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; idr0 %08x "
             "idr2 %08x (output %u bits); our table at %#llx (%u pages): identity 0x80000000-0xffffffff, windows %#x + %u x 32 MiB",
-            shared.plan.bank, shared.plan.group, shared.plan.stage == smmu::Stage::s1 ? "stage 1" : "stage 2", shared.plan.cbar, shared.plan.cba2r, shared.found.sctlr, shared.found.tcr,
-            shared.found.tcr2, shared.found.ttbr0hi, shared.found.ttbr0lo, shared.found.mair0, idr0, idr2, smmu::kPaBits[shared.plan.pasize], (unsigned long long)shared.tables.pa,
-            smmu::kTablePages, Out::kSurfaces.iova(0), smmu::kSlots);
-    const smmu::EnableResult r = smmu::enableBank(shared.plan, shared.found, shared.tables.pa, 50000, io);
-    const smmu::BankRegs now = smmu::readBank(io, shared.plan.cb);
+            plan.bank, plan.group, plan.stage == smmu::Stage::s1 ? "stage 1" : "stage 2", plan.cbar, plan.cba2r, found.sctlr, found.tcr,
+            found.tcr2, found.ttbr0hi, found.ttbr0lo, found.mair0, idr0, idr2, smmu::kPaBits[plan.pasize], (unsigned long long)tables.pa,
+            smmu::kTablePages, smmu::kSurfaces.base, smmu::kSlots);
+    const smmu::EnableResult r = smmu::enableBank(plan, found, tables.pa, 50000, io);
+    const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     if (!r.ok) {
       hw.note("smmu: translation NOT on: %s; fsr %08x far %08x%08x fsynr0 %08x after %u us; bank %s (sctlr %08x ttbr0 %08x%08x)", r.why, r.fsr,
-              r.farHi, r.farLo, r.fsynr0, r.watchedUs, r.restored ? "back as shared.found" : "NOT as shared.found", now.sctlr, now.ttbr0hi, now.ttbr0lo);
+              r.farHi, r.farLo, r.fsynr0, r.watchedUs, r.restored ? "back as found" : "NOT as found", now.sctlr, now.ttbr0hi, now.ttbr0lo);
       return false;
     }
-    shared.smmuOn = true;
+    on = true;
     hw.note("smmu: translation on in place: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; fsr 0 for %u us of the display's "
             "own fetches", now.sctlr, now.tcr, now.tcr2, now.ttbr0hi, now.ttbr0lo, now.mair0, r.watchedUs);
     return true;
@@ -951,21 +936,36 @@ class Flipper {
     return ok;
   }
 
-  // Map pages into slot s (TLB synced), checked through our own shared.tables. False: the slot left empty.
-  bool mapPages(unsigned s, unsigned count, const char **why)
+  bool tlbSync()
   {
-    if (!smmu::mapSlot(shared.tables, Out::kSurfaces, s, pages, count, shared.guardPa, [&](const void *p, size_t n) { hw.clean(p, n); }, why)) return false;
-    SmmuIo io{hw};
-    const Walk first = smmu::lookup(shared.tables, Out::kSurfaces.iova(s)), last = smmu::lookup(shared.tables, Out::kSurfaces.iova(s) + (count - 1) * 4096u + 4092u);
-    const Walk guard = smmu::lookup(shared.tables, Out::kSurfaces.iova(s) + count * 4096u);
-    const bool synced = smmu::tlbSync(io, shared.plan.cb);
+    bool done = false;
+    hw.withTlbLock([&] {
+      SmmuIo io{hw};
+      done = smmu::tlbSync(io, shared.plan.cb);
+    });
+    return done;
+  }
+  // On a failed external TLBI the caller keeps the slot and backing
+  // pinned. No reuse until stop confirms both fetch idle and invalidation.
+  bool mapPages(const smmu::Pool &pool, unsigned s, unsigned count, const char **why)
+  {
+    smmu::Tables &tables = shared.tables;
+    if (!smmu::mapSlot(tables, pool, s, pages, count, shared.guardPa, [&](const void *p, size_t n) { hw.clean(p, n); }, why)) return false;
+    const Walk first = smmu::lookup(tables, pool.iova(s)), last = smmu::lookup(tables, pool.iova(s) + (count - 1) * 4096u + 4092u);
+    const Walk guard = smmu::lookup(tables, pool.iova(s) + count * 4096u);
+    const bool synced = tlbSync();
     if (!first.ok || first.pa != pages[0] || !last.ok || last.pa != pages[count - 1] + 4092 || !guard.ok || guard.pa != shared.guardPa || !synced) {
       *why = synced ? "the window does not translate as written" : "TLB sync timeout";
-      smmu::unmapSlot(shared.tables, Out::kSurfaces, s, [&](const void *p, size_t n) { hw.clean(p, n); });
-      smmu::tlbSync(io, shared.plan.cb);
+      if (!Out::kPanel && !synced) state = State::quarantined;
+      else unmap(pool, s);
       return false;
     }
     return true;
+  }
+  void unmap(const smmu::Pool &pool, unsigned s)
+  {
+    smmu::unmapSlot(shared.tables, pool, s, [&](const void *p, size_t n) { hw.clean(p, n); });
+    if (!tlbSync() && !Out::kPanel) state = State::quarantined;
   }
   static constexpr uint32_t kCursorAlign = 16;
   inline Need checkCursor(const Sm8750DpuCursorRequest &c)
@@ -992,36 +992,7 @@ class Flipper {
     return n;
   }
 
-  void unmap(unsigned s)
-  {
-    SmmuIo io{hw};
-    smmu::unmapSlot(shared.tables, Out::kSurfaces, s, [&](const void *p, size_t n) { hw.clean(p, n); });
-    smmu::tlbSync(io, shared.plan.cb);
-  }
-  bool mapCursorPages(unsigned s, unsigned count, const char **why)
-  {
-    if (!smmu::mapSlot(shared.tables, Out::kCursors, s, pages, count, shared.guardPa, [&](const void *p, size_t n) { hw.clean(p, n); }, why)) return false;
-    SmmuIo io{hw};
-    const Walk first = smmu::lookup(shared.tables, Out::kCursors.iova(s));
-    const Walk last = smmu::lookup(shared.tables, Out::kCursors.iova(s) + (count - 1) * 4096u + 4092u);
-    const Walk guard = smmu::lookup(shared.tables, Out::kCursors.iova(s) + count * 4096u);
-    const bool synced = smmu::tlbSync(io, shared.plan.cb);
-    if (!first.ok || first.pa != pages[0] || !last.ok || last.pa != pages[count - 1] + 4092 || !guard.ok || guard.pa != shared.guardPa || !synced) {
-      *why = synced ? "the cursor window does not translate as written" : "TLB sync timeout";
-      smmu::unmapSlot(shared.tables, Out::kCursors, s, [&](const void *p, size_t n) { hw.clean(p, n); });
-      smmu::tlbSync(io, shared.plan.cb);
-      return false;
-    }
-    return true;
-  }
-  void unmapCursor(unsigned s)
-  {
-    SmmuIo io{hw};
-    smmu::unmapSlot(shared.tables, Out::kCursors, s, [&](const void *p, size_t n) { hw.clean(p, n); });
-    smmu::tlbSync(io, shared.plan.cb);
-  }
-
-  // Step 3: the test pattern at IOVA 0x10000000 for holdMs and back, then the minute's fault check, then the bank as shared.found.
+  // Step 3: the test pattern at IOVA 0x10000000 for holdMs and back, then the minute's fault check, then the bank as found.
   bool pattern()
   {
     unsigned count = 0;
@@ -1031,7 +1002,7 @@ class Flipper {
       return false;
     }
     const char *why = nullptr;
-    if (!mapPages(0, count, &why)) {
+    if (!mapPages(Out::kSurfaces, 0, count, &why)) {
       hw.note("flip 3: the test buffer not mapped: %s", why);
       hw.surfaceRelease(cookie);
       return false;
@@ -1059,7 +1030,7 @@ class Flipper {
       return false;
     }
     slots.shown = -1;
-    unmap(0);
+    unmap(Out::kSurfaces, 0);
     slots.clear(0);
     hw.surfaceRelease(cookie);
     hw.note("flip 3: translation stays on with the identity blocks for %u s, then the fault status again", cfg.minuteMs / 1000);
@@ -1118,7 +1089,8 @@ class Flipper {
   // ------------------------------------------------------------------------------------------------------- the service
   void evict(unsigned s)
   {
-    unmap(s);
+    unmap(Out::kSurfaces, s);
+    if (state == State::quarantined) return;
     hw.surfaceRelease(slots.slot[s].cookie);
     slots.clear(s);
     cleanEpochs[s] = {};
@@ -1126,7 +1098,8 @@ class Flipper {
   }
   void evictCursor(unsigned s)
   {
-    unmapCursor(s);
+    unmap(Out::kCursors, s);
+    if (state == State::quarantined) return;
     hw.surfaceRelease(cursorSlots.slot[s].cookie);
     cursorSlots.clear(s);
     cursorBackingBytes[s] = 0;
@@ -1171,6 +1144,7 @@ class Flipper {
       cs = cursorSlots.victim();
       if (cs < 0) return kSm8750DpuFlipSlots;
       if (cursorSlots.slot[cs].key) evictCursor(unsigned(cs));
+      if (state == State::quarantined) return kSm8750DpuFlipMemory;
       unsigned count = 0;
       void *cookie = nullptr;
       const char *why = "?";
@@ -1182,10 +1156,11 @@ class Flipper {
         hw.surfaceRelease(cookie);
         return kSm8750DpuFlipSize;
       }
-      if (!mapCursorPages(unsigned(cs), count, &why)) {
+      if (!mapPages(Out::kCursors, unsigned(cs), count, &why)) {
         hw.note("cursor: a %llux%llu surface not mapped into cursor window %d: %s", (unsigned long long)c.width,
                 (unsigned long long)c.height, cs, why);
-        hw.surfaceRelease(cookie);
+        if (state == State::quarantined) cursorSlots.take(unsigned(cs), c.surface, c.memory, cookie, count);
+        else hw.surfaceRelease(cookie);
         return kSm8750DpuFlipMemory;
       }
       cursorSlots.take(unsigned(cs), c.surface, c.memory, cookie, count);
@@ -1268,11 +1243,9 @@ class Flipper {
     if (r.flagsRowBytes && !ubwcReady) return refuse(r, kSm8750DpuFlipFormat);
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : width, sh = r.sourceHeight ? r.sourceHeight : height;
     if (sw != width || sh != height || r.sourceX || r.sourceY) {
-      if (!externalSubrect(sw, sh)) {
-        if (!scaleReady) return refuse(r, kSm8750DpuFlipSize);
-        for (unsigned i = 0; i < path.count; ++i)
-          if (!scale::supported(scaling[i], sw, sh, width, height)) return refuse(r, kSm8750DpuFlipSize);
-      }
+      if (!scaleReady) return refuse(r, kSm8750DpuFlipNativeRequired);
+      for (unsigned i = 0; i < path.count; ++i)
+        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kSm8750DpuFlipNativeRequired);
     }
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
@@ -1292,6 +1265,7 @@ class Flipper {
       s = slots.victim();
       if (s < 0) return refuse(r, kSm8750DpuFlipSlots);
       if (slots.slot[s].key) evict(unsigned(s));
+      if (state == State::quarantined) return refuse(r, kSm8750DpuFlipMemory);
       unsigned count = 0;
       void *cookie = nullptr;
       const char *why = "?";
@@ -1303,9 +1277,10 @@ class Flipper {
         hw.surfaceRelease(cookie);
         return refuse(r, kSm8750DpuFlipSize);
       }
-      if (!mapPages(unsigned(s), count, &why)) {
+      if (!mapPages(Out::kSurfaces, unsigned(s), count, &why)) {
         hw.note("flip: a %llux%llu surface not mapped into window %d: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
-        hw.surfaceRelease(cookie);
+        if (state == State::quarantined) slots.take(unsigned(s), r.surface, r.memory, cookie, count);
+        else hw.surfaceRelease(cookie);
         return refuse(r, kSm8750DpuFlipMemory);
       }
       slots.take(unsigned(s), r.surface, r.memory, cookie, count);
@@ -1322,10 +1297,9 @@ class Flipper {
     const uint64_t cleanUs = hw.nowUs() - c0;
     PreparedCursor pc{};
     const uint32_t curErr = prepareCursor(r.cursor, pc, false);
+    if (state == State::quarantined) return refuse(r, kSm8750DpuFlipMemory);
     if (curErr != kSm8750DpuFlipShown) {
-      if constexpr (Out::kPanel) {
-        if (!r.flagsRowBytes) return refuse(r, curErr);
-      }
+      if (Out::kPanel && !r.flagsRowBytes) return refuse(r, curErr);
       ++st.refused[curErr];   // nobody could copy the frame and draw the cursor into it: shown without
       pc = {cursorReady, -1, {}};
     }
@@ -1358,6 +1332,9 @@ class Flipper {
       noteLatchTimeout(l, "a flip");
       return refuse(r, kSm8750DpuFlipLatch);
     }
+    // Treat the affected presentation as unconfirmed so the compositor
+    // retains the cursor too. Later scaled submissions fail before mapping.
+    if (scaleFault && isScaled(t)) return refuse(r, kSm8750DpuFlipNativeRequired);
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a flip");
     noteDecodeErrors();
     if (curNewProgram) ++st.cursorFlips;
@@ -1428,68 +1405,6 @@ class Flipper {
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }
 
-#if SM8750_DPU_EXTERNAL
-  bool start(const Sm8750DpuTiming &t, unsigned firstMixer, const Sm8750DpuDscConfig &dsc = {})
-    requires(!Out::kPanel)
-  {
-    const unsigned mixers = sm8750DpuMixers(t, dsc.slices);
-    if (state == State::ready || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
-    layout = {t, firstMixer, mixers, dsc};
-    width = t.width;
-    height = t.height;
-    plane = layout.plane();
-    path = {};
-    path.ok = true;
-    path.ctl = output::kCtl;
-    path.flushMask = layout.pipeBits(&Pipe::flushBit);
-    path.count = path.rects = mixers;
-    path.clear = output::kSolidFill;
-    for (unsigned i = 0; i < mixers; ++i) {
-      path.pipe[i] = {};
-      path.pipe[i].pipe = output::kPipe[i];
-      path.pipe[i].format[0] = output::kFormat | output::kSolidFill;
-    }
-    output::connect(hw, layout, cursorDefaults);
-    for (unsigned i = 0; i < mixers; ++i) plainRows[i].capture(hw, kMdp + kPipes[output::kPipe[i]].base);
-    ubwcReady = cursorReady = true;
-    current = programmed = Target{};
-    programmedValid = cursorProgrammedValid = true;
-    cursorCurrent = cursorProgrammed = {};
-    unlatched = false;
-    pendingFlushMask = 0;
-    st = {};
-    __atomic_store_n(&shared.smmuFaults[Out::kIndex], 0, __ATOMIC_RELAXED);
-    hw.wr(kMdp + kTopIntrClear, Out::kVsync | Out::kUnderrun);
-    baseEn = Out::kUnderrun;
-    hw.withIntrLock([&] { vblank = {}; });
-    writeEn(baseEn);
-    state = State::ready;
-    return true;
-  }
-  bool stop()
-    requires(!Out::kPanel)
-  {
-    if (state != State::ready) return true;
-    state = State::off;
-    hw.withIntrLock([&] { vblank.disable(); });
-    writeEn(0);
-    const bool ok = output::disconnect(hw, layout, cfg.latchMs);
-    hw.wr(kMdp + kTopIntrClear, Out::kVsync | Out::kUnderrun);
-    slots.shown = slots.pending = cursorSlots.shown = cursorSlots.pending = -1;
-    for (unsigned i = 0; i < smmu::kSlots; ++i)
-      if (slots.slot[i].key) evict(i);
-    for (unsigned i = 0; i < smmu::kCursorSlots; ++i)
-      if (cursorSlots.slot[i].key) evictCursor(i);
-    return ok;
-  }
-  uint32_t refresh() const
-  {
-    if constexpr (Out::kPanel) return kModes[mode].hz;
-    else return uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / layout.timing.htotal() / layout.timing.vtotal());
-  }
-  uint64_t smmuFaults() const { return __atomic_load_n(&shared.smmuFaults[Out::kIndex], __ATOMIC_RELAXED); }
-#endif
-
   // The watch while a surface is shown (the caller's thread, every cfg.watchS): faults and underruns told. Also the summary.
   void watch()
   {
@@ -1555,6 +1470,82 @@ class Flipper {
     cad.reset(now);
   }
 
+  // The external output up at a timing: its path connected and black, the flips served. The bank translates (the panel's ladder) and the
+  // pixel clock runs.
+  bool start(const Sm8750DpuTiming &t, unsigned firstMixer, const Sm8750DpuDscConfig &dsc = {})
+    requires(!Out::kPanel)
+  {
+    const unsigned mixers = sm8750DpuMixers(t, dsc.slices);
+    if (state != State::off || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
+    layout = {t, firstMixer, mixers, dsc};
+    width = t.width;
+    height = t.height;
+    plane = layout.plane();
+    path = {};
+    path.ok = true;
+    path.ctl = output::kCtl;
+    path.flushMask = layout.pipeBits(&Pipe::flushBit);
+    path.count = path.rects = mixers;
+    path.clear = output::kSolidFill;
+    for (unsigned i = 0; i < mixers; ++i) {
+      path.pipe[i] = {};
+      path.pipe[i].pipe = output::kPipe[i];
+      path.pipe[i].format[0] = output::kFormat | output::kSolidFill;
+    }
+    output::connect(hw, layout, cursorDefaults);
+    disconnected = false;
+    for (unsigned i = 0; i < mixers; ++i) plainRows[i].capture(hw, kMdp + kPipes[output::kPipe[i]].base);
+    ubwcReady = cursorReady = true;
+    current = programmed = Target{};   // nothing shown: the fill
+    programmedValid = cursorProgrammedValid = true;
+    cursorCurrent = cursorProgrammed = {};
+    unlatched = false;
+    pendingFlushMask = 0;
+    st = {};
+    __atomic_store_n(&shared.smmuFaults[Out::kIndex], 0, __ATOMIC_RELAXED);
+    irqClear(Out::kVsync | Out::kUnderrun);
+    baseEn = Out::kUnderrun;
+    hw.withIntrLock([&] { vblank = {}; });   // as the enables below have it
+    writeEn(baseEn);
+    state = State::ready;
+    return true;
+  }
+  // The output down and every window let go. The pixel clock still runs.
+  bool stop()
+    requires(!Out::kPanel)
+  {
+    if (state == State::off) return true;
+    state = State::quarantined;
+    hw.withIntrLock([&] { vblank.disable(); });
+    writeEn(0);
+    if (!disconnected && !output::disconnect(hw, layout, cfg.latchMs)) return false;
+    disconnected = true;
+    irqClear(Out::kVsync | Out::kUnderrun);
+    // Drain a previous invalidate before changing any descriptor. Batch
+    // both pools, then confirm the new translations before releasing even
+    // one cookie. A late timeout keeps all slots reserved for the retry.
+    if (slots.used() || cursorSlots.used()) {
+      if (!tlbSync()) return false;
+      auto clear = [&](const smmu::Pool &pool, unsigned i) {
+        smmu::unmapSlot(shared.tables, pool, i, [&](const void *p, size_t n) { hw.clean(p, n); });
+      };
+      for (unsigned i = 0; i < smmu::kSlots; ++i)
+        if (slots.slot[i].key) clear(Out::kSurfaces, i);
+      for (unsigned i = 0; i < smmu::kCursorSlots; ++i)
+        if (cursorSlots.slot[i].key) clear(Out::kCursors, i);
+      if (!tlbSync()) return false;
+    }
+    for (auto &slot : slots.slot)
+      if (slot.key) hw.surfaceRelease(slot.cookie);
+    for (auto &slot : cursorSlots.slot)
+      if (slot.key) hw.surfaceRelease(slot.cookie);
+    slots = {};
+    cursorSlots = {};
+    invalidateCleanEpochs();
+    state = State::off;
+    return true;
+  }
+
   // At most one line per cfg.summaryS, and only when something happened in it (or force).
   void summary(bool force)
   {
@@ -1578,7 +1569,7 @@ class Flipper {
             (unsigned long long)st.refused[kSm8750DpuFlipOff], (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
             (unsigned long long)st.latchTimeouts, (unsigned long long)st.lateLatches, (unsigned long long)st.underruns,
-            (unsigned long long)st.smmuFaults, (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
+            (unsigned long long)smmuFaults(), (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
             state == State::ready ? "serving" : state == State::failed ? "bring-up failed" : "not serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
     if (cursorReady)
@@ -1612,7 +1603,7 @@ class Flipper {
     const bool restored = smmuStop("revert");
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key) continue;
-      if (!restored) unmap(i);
+      if (!restored) unmap(Out::kSurfaces, i);
       hw.surfaceRelease(slots.slot[i].cookie);
       slots.clear(i);
     }

@@ -40,47 +40,22 @@
 #include "DpuFlipKernel.h"
 #include "DpuPanel.h"
 #include "Sm8750DpuFlipClient.h"
-#include "Sm8750DpuOutput.h"
 #include <Sm8750Bandwidth.h>
 
 using namespace sm8750dpu;
 
-static IOLock *gBandwidthLock;
-static bool gScanning = true;
-static uint32_t gScanoutKbps = scanoutKbps(kModes[kBootModeIndex]);
-static uint32_t gExternalKbps = 0;
-static unsigned gPanelVariant = 0;
-static void voteScanout()
-{
-  const uint32_t avg = (gScanning ? gScanoutKbps : 0u) + gExternalKbps;
-  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, avg, avg ? kScanoutPeakKbps : 0u);
-}
 void scanoutBandwidth(bool on)
 {
-  if (gBandwidthLock) IOLockLock(gBandwidthLock);
-  gScanning = on;
-  voteScanout();
-  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
+  const Mode &mode = kModes[kBootModeIndex];
+  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, on ? scanoutKbps(mode) : 0u, on ? kScanoutPeakKbps : 0u);
 }
-void sm8750dpu::panelBandwidth(uint32_t kbps)
-{
-  if (gBandwidthLock) IOLockLock(gBandwidthLock);
-  gScanoutKbps = kbps;
-  voteScanout();
-  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
-}
-unsigned sm8750dpu::panelVariantIndexCurrent()
-{
-  return __atomic_load_n(&gPanelVariant, __ATOMIC_ACQUIRE);
-}
+
 #if SM8750_DPU_EXTERNAL
 void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t)
 {
+  // Same four bytes per pixel and 120% fetch margin as scanoutKbps.
   const uint32_t kbps = t.pixelKhz ? uint32_t(uint64_t(t.pixelKhz) * t.width / t.htotal() * 4 * 120 / 100) : 0;
-  if (gBandwidthLock) IOLockLock(gBandwidthLock);
-  gExternalKbps = kbps;
-  voteScanout();
-  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
+  sm8750_bandwidth(SM8750_BANDWIDTH_EXTERNAL, kbps, kbps ? kScanoutPeakKbps : 0);
 }
 #endif
 
@@ -755,8 +730,6 @@ IOService *Sm8750Dpu::probe(IOService *provider, SInt32 *score)
 bool Sm8750Dpu::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  gBandwidthLock = IOLockAlloc();
-  if (!gBandwidthLock) return false;
   note("start: sm8750-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
        gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);
@@ -784,16 +757,13 @@ bool Sm8750Dpu::start(IOService *provider)
 IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   IOReturn result = kIOReturnUnsupported;
+#if SM8750_DPU_EXTERNAL
+  if (name && name->isEqualTo(kSm8750DpuOutputFunction)) return outputFunction(static_cast<Sm8750DpuOutputRequest *>(p1));
+#endif
   if (flipFunction(name, p1, p2, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
     return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
-  if (name && name->isEqualTo(kSm8750DpuModeFunction))
-    return modeFunction(unsigned(uintptr_t(p1)));
-#if SM8750_DPU_EXTERNAL
-  if (name && name->isEqualTo(kSm8750DpuOutputFunction))
-    return outputFunction(static_cast<Sm8750DpuOutputRequest *>(p1));
-#endif
   if (name && name->isEqualTo("IOPlatformSleepAction")) {
     IOReturn r = kIOReturnSuccess;
     dpuSlicesPlatformFunction(name, p1, p2, p3, &r);
@@ -833,7 +803,6 @@ void Sm8750Dpu::run()
   surveyPanelId(s, load);
   if (s.panelIdRead) {
     const unsigned vi = panelVariantIndex(s.panelIdIo);
-    __atomic_store_n(&gPanelVariant, vi, __ATOMIC_RELEASE);
     note("panel id: gpio%u cfg %08x io %08x (in=%u) -> %s", kPanelIdGpio, s.panelIdCfg, s.panelIdIo, s.panelIdIo & 1u,
          panelVariant(vi).name);
   }

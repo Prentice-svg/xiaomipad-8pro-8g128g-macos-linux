@@ -7,12 +7,11 @@
 #include <string.h>
 #include <LogLine.h>
 #include "DpuSurvey.h"
+#include <Sm8750DpuOutput.h>
 
 class IOService;
 class OSSymbol;
 struct Sm8750DpuScanoutRequest;
-struct Sm8750DpuOutputRequest;
-struct Sm8750DpuTiming;
 
 namespace sm8750dpu {
 
@@ -29,9 +28,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
 bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
-void panelBandwidth(uint32_t kbps);
-unsigned panelVariantIndexCurrent();
-IOReturn modeFunction(unsigned mode);
+
 #if SM8750_DPU_EXTERNAL
 IOReturn outputFunction(Sm8750DpuOutputRequest *request);
 bool externalHeld();
