@@ -1728,7 +1728,7 @@ static IOReturn waitFrame(GpuFrame *frame, GpuFrameWake *wake)
   unsigned layer = 0;
   for (const void *surface : frame->surfaces) {
     if (wake) wake->layer = layer;
-    if (surface) status = device->waitSurface(surface, frame->deadline, &run, wake);
+    if (surface) status = device->waitSurface(surface, frame->deadline, &run);
     if (status != kIOReturnSuccess) break;
     ++layer;
   }
