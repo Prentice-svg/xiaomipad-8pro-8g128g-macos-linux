@@ -429,6 +429,11 @@ class Flipper {
   cursor::Plane plane = Out::kPanel ? cursor::kPanelPlane : cursor::Plane{};
   output::Layout layout;      // the external output's
   unsigned panelHz = kModes[kBootModeIndex].hz;
+  bool stretches = false;     // the timing engines are ready for still() (timing::prepareStill)
+  bool stretched = false;     // the frames are currently stretched to stillHz
+  bool leaving = false;       // clear AVR on the next frame start (never cut a long frame short)
+  unsigned stillHz = kDefaultStillHz;
+  uint64_t stretchCount = 0;
   Target current;             // what the pipes fetch (latched)
   Target programmed;          // shadow register state, including a flush that has not latched
   bool programmedValid = false;
@@ -478,10 +483,36 @@ class Flipper {
       hw.barrier();
     });
   }
+  void stretch(bool on)
+  {
+    if constexpr (Out::kPanel) {
+      for (unsigned i = 1; i <= 2; ++i) hw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrControl, on ? 1u : 0u);
+      hw.barrier();
+      leaving = false;
+      if (on && !stretched) ++stretchCount;
+      __atomic_store_n(&stretched, on, __ATOMIC_RELEASE);
+    }
+  }
+  void still(bool on)
+  {
+    if constexpr (Out::kPanel) {
+      if (on && stretches) stretch(true);
+      else leaving = stretched;
+    }
+  }
+  void hold()
+  {
+    if constexpr (Out::kPanel) {
+      vsyncOn();
+      hw.withIntrLock([&] { still(false); });
+      for (uint32_t ms = 0; __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && ms < cfg.latchMs; ++ms) hw.sleepMs(1);
+    }
+  }
   void vsyncOn()
   {
     hw.vsyncArm();   // first: an interrupt right after the enable already counts
     hw.withIntrLock([&] {
+      still(false);
       if (vblank.beginFlip(vblankKeepFrames)) {
         irqClear(Out::kVsync);
         intrEn |= Out::kVsync;
@@ -498,10 +529,19 @@ class Flipper {
         irqEnable(intrEn);
         irqClear(Out::kVsync);
         hw.barrier();
+        still(true);
       }
     });
   }
-  bool frameStarted() { return vblank.onVsyncIrq(); }
+  bool frameStarted()
+  {
+    if constexpr (Out::kPanel) {
+      if (leaving) stretch(false);
+    }
+    if (!vblank.onVsyncIrq()) return false;
+    still(true);
+    return true;
+  }
   // Underrun bits since the last call (the raw status, and what the handler cleared), cleared.
   uint32_t underruns()
   {
@@ -522,7 +562,10 @@ class Flipper {
   // One frame rounded up to ms, plus 1 ms for waitVsync()'s step: a vsync always falls into it.
   uint32_t latchSliceUs() const
   {
-    const uint32_t hz = refresh();
+    const uint32_t baseHz = refresh();
+    const uint32_t hz = (Out::kPanel && __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && stillHz && stillHz < baseHz)
+                            ? stillHz
+                            : baseHz;
     return ((1000 + hz - 1) / hz + 1) * 1000;
   }
   uint32_t fsr() { return shared.smmuOn ? hw.smmuRd(shared.plan.cb + smmu::kFsr) : 0; }
@@ -616,6 +659,7 @@ class Flipper {
         hw.irqDelivered();
       } else if (live && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync)) {
         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
+        if (Out::kPanel && __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && !hw.irqLive()) hw.withIntrLock([&] { stretches = false; stretch(false); });
       }
     }
   }

@@ -31,6 +31,7 @@
 #include <vm/memory_types.h>
 #include "DpuFlip.h"
 #include "DpuFlipKernel.h"
+#include "DpuTiming.h"
 #include <Sm8750Bandwidth.h>
 #include <Sm8750DpClient.h>
 #include "Sm8750Irq.h"
@@ -674,14 +675,55 @@ uint32_t flipPendingUnderruns(bool clear)
   return bits & flip::kUnderrunBits;
 }
 
+namespace {
+struct TimingIo {
+  uint32_t rd(uint64_t pa) { return rd32(gBlock.mdss + uintptr_t(pa - kMdss)); }
+  void wr(uint64_t pa, uint32_t v)
+  {
+    storeRaw(pa, v);
+    dsb();
+  }
+  void delayUs(uint32_t us) { IODelay(us); }
+  void sleepMs(uint32_t ms) { IOSleep(ms); }
+  uint64_t nowUs() { return sm8750dpu::nowUs(); }
+};
+
+void publishStillProperty()
+{
+  if (!gOwner) return;
+  char buf[96];
+  snprintf(buf, sizeof buf, "enabled=%u still_hz=%u stretched=%u stretches=%llu",
+           unsigned(gFlipper.stretches), gFlipper.stillHz,
+           unsigned(__atomic_load_n(&gFlipper.stretched, __ATOMIC_ACQUIRE)),
+           static_cast<unsigned long long>(gFlipper.stretchCount));
+  gOwner->setProperty("sm8750-dpu-still", buf);
+}
+
+// Under gLock, with gBlock.mdss mapped and panel not paused.
+bool applyStillHz(unsigned hz)
+{
+  if (gFlipper.state != flip::State::ready || !gBlock.mdss) return false;
+  gFlipper.hold();
+  TimingIo io;
+  const bool ok = gHw.irqLive() && timing::prepareStill(io, unsigned(gFlipper.path.ctl), kModes[kBootModeIndex], hz);
+  gFlipper.stillHz = hz;
+  gFlipper.stretches = ok;
+  gFlipper.vsyncOff();
+  publishStillProperty();
+  return ok;
+}
+}  // namespace
+
 void flipPanelBegin()
 {
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
+    if (gFlipper.state == flip::State::ready && gBlock.mdss) gFlipper.hold();
     __atomic_store_n(&gPanelPaused, true, __ATOMIC_RELEASE);
     gHw.withIntrLock([] {
       const bool off = gFlipper.vblank.disable();
       if (!gBlock.mdss || gFlipper.state != flip::State::ready) return;
+      gFlipper.stretch(false);
       if (off) storeVsync<flip::PanelOutput>(gFlipper, false);
     });
     IOLockUnlock(lock);
@@ -693,7 +735,11 @@ void flipPanelEnd(bool paused)
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     __atomic_store_n(&gPanelPaused, paused, __ATOMIC_RELEASE);
-    if (!paused) gFlipper.invalidateCleanEpochs();
+    if (!paused) {
+      gFlipper.invalidateCleanEpochs();
+      if (gFlipper.state == flip::State::ready && gBlock.mdss && gFlipper.stillHz)
+        applyStillHz(gFlipper.stillHz);
+    }
     IOLockUnlock(lock);
     gWatch.kick();
 #if SM8750_DPU_EXTERNAL
@@ -874,6 +920,7 @@ static IOReturn vsyncRequest(Engine &engine, KernelHw &hw, Serving serving, Sm87
     if (!engine.vblank.flipBusy && engine.vblank.enabled && gBlock.mdss && engine.state == flip::State::ready) {
       engine.vblank.enabled = false;
       storeVsync<Output>(engine, false);
+      engine.still(true);
     }
   };
   const bool irqLive = hw.irqLive();
@@ -888,8 +935,9 @@ static IOReturn vsyncRequest(Engine &engine, KernelHw &hw, Serving serving, Sm87
       case kSm8750DpuVsyncActivity: {
         const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffFrames;
         engine.vblankKeepFrames = frames;
-        if (live && engine.vblank.activity(frames)) {
-          storeVsync<Output>(engine, true);
+        if (live) {
+          engine.still(false);
+          if (engine.vblank.activity(frames)) storeVsync<Output>(engine, true);
         }
         break;
       }
@@ -921,8 +969,14 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
     }
     const bool irqLive = gHw.irqLive();
     gHw.withIntrLock([&] {
-      if (irqLive && panelServing() && gHw.vsync.callback && gFlipper.vblank.expectInput(gFlipper.vblankKeepFrames))
-        storeVsync<flip::PanelOutput>(gFlipper, true);
+      if (irqLive && panelServing()) {
+        gFlipper.still(false);
+        const bool wantVsync =
+            (gHw.vsync.callback && gFlipper.vblank.expectInput(gFlipper.vblankKeepFrames)) ||
+            (gFlipper.leaving && gFlipper.vblank.activity(
+                gFlipper.vblankKeepFrames ? gFlipper.vblankKeepFrames : kSm8750DpuVsyncOffFrames));
+        if (wantVsync) storeVsync<flip::PanelOutput>(gFlipper, true);
+      }
     });
     *result = kIOReturnSuccess;
     return true;
@@ -1080,6 +1134,60 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 
 
+int stillHzSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int val = int(gFlipper.stillHz);
+  const int err = sysctl_handle_int(nullptr, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val != 0 && (val < 24 || val >= int(gFlipper.panelHz))) return EINVAL;
+  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return EBUSY;
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  if (!lock) return ENXIO;
+  IOLockLock(lock);
+  if (!__atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE) && gFlipper.state == flip::State::ready)
+    applyStillHz(unsigned(val));
+  else
+    gFlipper.stillHz = unsigned(val);
+  IOLockUnlock(lock);
+  return 0;
+}
+
+int stillStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char out[128];
+  snprintf(out, sizeof out, "enabled=%u still_hz=%u stretched=%u stretches=%llu frames=%u",
+           unsigned(gFlipper.stretches), gFlipper.stillHz,
+           unsigned(__atomic_load_n(&gFlipper.stretched, __ATOMIC_ACQUIRE)),
+           static_cast<unsigned long long>(gFlipper.stretchCount),
+           gBlock.mdss ? gFlipper.frames() : 0u);
+  return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+
+void registerStillSysctls()
+{
+  static struct sysctl_oid oidHz;
+  oidHz.oid_parent = &sysctl__machdep_children;
+  oidHz.oid_number = OID_AUTO;
+  oidHz.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidHz.oid_name = "sm8750_dpu_still_hz";
+  oidHz.oid_handler = stillHzSysctl;
+  oidHz.oid_fmt = "I";
+  oidHz.oid_descr = "Sm8750Dpu idle AVR refresh target Hz (0 off, 24..panelHz-1)";
+  oidHz.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidHz);
+
+  static struct sysctl_oid oidSt;
+  oidSt.oid_parent = &sysctl__machdep_children;
+  oidSt.oid_number = OID_AUTO;
+  oidSt.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidSt.oid_name = "sm8750_dpu_still";
+  oidSt.oid_handler = stillStatusSysctl;
+  oidSt.oid_fmt = "A";
+  oidSt.oid_descr = "Sm8750Dpu idle AVR refresh state";
+  oidSt.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidSt);
+}
+
 void registerCleanSkipSysctl()
 {
   static struct sysctl_oid oid;
@@ -1125,7 +1233,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
   note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level,
        cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
-  IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
+  IOMemoryMap *mdss = mapIo(kMdss, kDsi[1] + kDsiBytes - kMdss);
   if (!mdss) {
     stage(-6, "B1b: the MDSS/DPU block does not map");
     publish("failed: no mapping");
@@ -1195,6 +1303,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   stage(8, ready ? "B1b: serving" : "B1b: done");
   if (!ready) return;
+  registerStillSysctls();
+  {
+    uint32_t wantStill = bootArg("sm8750-dpu-still-hz", kDefaultStillHz);
+    if (wantStill != 0) {
+      if (wantStill < 24) wantStill = 24;
+      if (wantStill >= gFlipper.panelHz) wantStill = gFlipper.panelHz - 1;
+    }
+    IOLockLock(lock);
+    const bool stillOk = wantStill ? applyStillHz(wantStill) : (gFlipper.stillHz = 0, gFlipper.stretches = false, publishStillProperty(), false);
+    IOLockUnlock(lock);
+    note("panel: a still picture %s (%u Hz)",
+         stillOk ? "slows the refresh" : (wantStill ? "keeps the refresh: the timing engines did not take the words" : "AVR disabled"),
+         wantStill);
+  }
 #if SM8750_DPU_EXTERNAL
   uint64_t tables = 0;
   if (sm8750DpMode() != kSm8750DpOff) {   // now: this much contiguous memory is there at boot
