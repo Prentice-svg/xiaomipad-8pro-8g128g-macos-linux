@@ -3,7 +3,7 @@
 #import "Buffer.h"
 #import "Heap.h"
 #import "Sparse.h"
-#include "../SurfacePixels.h"
+#include "../../../drivers/common/include/SurfacePixels.h"
 
 #include <algorithm>
 #include <os/lock.h>
