@@ -40,6 +40,7 @@ RELOCATED = (
     ('usr/local/libexec/', 'opt/piano/libexec/', False),
     ('Library/PrivilegedHelperTools/', 'opt/piano/libexec/', False),
     ('Applications/', 'opt/piano/Applications/', True),
+    ('Library/Input Methods/', 'opt/piano/Applications/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
     ('Library/Displays/', 'opt/piano/share/Displays/', True),
