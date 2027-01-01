@@ -630,6 +630,20 @@ def extra_version(name):
     return state.hexdigest()
 
 
+def npu_version():
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('npu'))
+    files = [p for p in sources(REPO / 'drivers/soc/npu')
+             if p.suffix in ('.cpp', '.c', '.h', '.py', '.json')]
+    power = REPO / 'drivers/soc/power/Sm8750Power'
+    files += [p for p in sorted(power.glob('Qcom*.*')) if p.suffix in ('.c', '.h')]
+    rpmh = REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750'
+    files += [rpmh / 'Sm8750Rpmh.c', rpmh / 'Sm8750Rpmh.h']
+    for path in files:
+        if path.is_file():
+            state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
 @dataclass(frozen=True)
 class DriverGroup:
     name: str
@@ -713,6 +727,7 @@ DRIVER_GROUPS = (
     DriverGroup('dp', ('Sm8750Dp',), lambda _inputs: extra_version('dp')),
     DriverGroup('camera', ('Sm8750Camera',), lambda _inputs: extra_version('camera'),
                 extra_artifacts=('Sm8750Camera.json.license',)),
+    DriverGroup('npu', ('PianoCdsp', 'PianoFastrpc'), lambda _inputs: npu_version()),
 )
 DRIVER_GROUP_BY_NAME = {g.name: g for g in DRIVER_GROUPS}
 DRIVER_MODULES = {g.name: list(g.modules) for g in DRIVER_GROUPS if not g.always_enabled}

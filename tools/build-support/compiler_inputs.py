@@ -31,6 +31,7 @@ DRIVER_GROUP_FUNCTIONS = {
     'torch': ('extra_driver',),
     'dp': ('extra_driver',),
     'camera': ('extra_driver',),
+    'npu': (),
     'wifi': (),
     'audio': (),
     'power': (),
