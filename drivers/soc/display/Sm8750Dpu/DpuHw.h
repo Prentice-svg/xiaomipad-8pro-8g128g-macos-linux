@@ -166,7 +166,7 @@ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008,
                    kDsiErrIntMask0 = 0x10c, kDsiIntrCtrl = 0x110, kDsiClkCtrl = 0x11c, kDsiClkStatus = 0x120,
                    kDsiVersion = 0x1f4, kDsiVidCompress = 0x2a0;
 constexpr uint32_t kDsiVidAvr = 1u << 29, kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
-constexpr unsigned kDefaultStillHz = 60;
+constexpr unsigned kDefaultStillHz = 30;
 // The video timing shadow of SM8750 (SunUEFI's working seamless-VFP patch, after the downstream timing double-buffer: DB_MODE = 1,
 // TOTAL, TIMING_FLUSH = 1, DB_MODE = 0 on both controllers): Linux-relative 0x1e4 (flush) / 0x1e8 (DB mode), i.e. base + 0x1e8 /
 // base + 0x1ec. The survey reads base + 0x1e4..0x1ec as raw words so a boot settles the exact place.

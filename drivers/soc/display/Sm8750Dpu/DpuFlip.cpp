@@ -1084,6 +1084,7 @@ void publishWatchProperties(const WatchState &w)
   gOwner->setProperty("sm8750-dpu-flips", w.st.flips, 64);
   gOwner->setProperty("sm8750-dpu-compressed-flips", w.st.compressedFlips, 64);
   gOwner->setProperty("sm8750-dpu-decode-errors", w.st.decodeErrors, 64);
+  publishStillProperty();
 }
 
 int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
