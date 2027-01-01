@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The variants of a pipeline for what it has met: a set of coded textures, or a threadgroup's size. PIPELINE is a pointer;
-// tests/metal/pipeline_variants.cpp has its own.
+// tests/pipeline_variants.cpp has its own.
 #pragma once
 #include <algorithm>
 #include <mutex>

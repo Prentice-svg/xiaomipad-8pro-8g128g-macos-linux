@@ -121,9 +121,20 @@ Translation Translator::run() {
     if (key.tessellation.vertices) translation.stages = patchStages(key, stage.arguments, shader->options);
     const auto *options = shader->options;
     translation.stages.push_back(std::exchange(shader, nullptr));
-    if (isMesh) translation.vertices = meshVertices(options);
+    if (isMesh) translation.drawing = {meshVertices(options)};
+    if (stage.drawsAttachments) translation.drawing = drawing(options);
     translation.stage = stage;
     return translation;
+}
+
+void Translator::begin(mesa_shader_stage which, const nir_shader_compiler_options *options) {
+    b = nir_builder_init_simple_shader(which, options, "drawing");
+    shader = b.shader;
+    impl = b.impl;
+}
+nir_shader *Translator::end() {
+    nir_shader_gather_info(shader, impl);
+    return std::exchange(shader, nullptr);
 }
 
 // ---- values
@@ -374,7 +385,7 @@ Value Translator::invoke(const llvm::CallInst &c) {
         return {};
     }
     if (f->isDeclaration()) return emitBuiltin(*this, c, f->getName());
-    if (f->getFunctionType() != c.getFunctionType()) throw Refusal("A call does not match the definition of " + f->getName().str());
+    if (!sameShape(f->getFunctionType(), c.getFunctionType())) throw Refusal("A call does not match the definition of " + f->getName().str());
     std::vector<Value> arguments;
     for (unsigned i = 0; i < f->arg_size(); ++i) arguments.push_back(get(c.getArgOperand(i)));
     if (f->isVarArg()) arguments.push_back(variableArguments(c, f->arg_size()));
@@ -541,17 +552,15 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::GetElementPtr: return {address(cast<llvm::GEPOperator>(i))};
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
-        if (!l.isAtomic() && l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
-        auto *cell = l.isAtomic() ? atomicCell(l.getPointerOperand(), t, l.getAlign().value())
-                                  : deref(l.getPointerOperand(), t, l.getAlign().value());
+        if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
+        auto *cell = deref(l.getPointerOperand(), t, l.getAlign().value());
         const unsigned how = access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | accessBy(l);
         return ordered(l.getOrdering(), cell->modes, [&] { return load(cell, t, how); });
     }
     case I::Store: {
         auto &s = cast<llvm::StoreInst>(i);
         auto *stored = s.getValueOperand()->getType();
-        auto *cell = s.isAtomic() ? atomicCell(s.getPointerOperand(), stored, s.getAlign().value())
-                                  : deref(s.getPointerOperand(), stored, s.getAlign().value());
+        auto *cell = deref(s.getPointerOperand(), stored, s.getAlign().value());
         return ordered(s.getOrdering(), cell->modes, [&] { return store(cell, stored, get(s.getValueOperand()), accessBy(s)), Value{}; });
     }
     case I::AtomicRMW: {

@@ -157,7 +157,7 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     settings = options.get('settings', {})
     if not recipe:
         # The published default account: users log in automatically and change the password later.
-        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
+        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, skip_setup=True)
 
     files = []
     inventory = {}
@@ -205,6 +205,13 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     add(PROJECT / 'image/org.piano.project-links.plist', 'System/Library/LaunchDaemons/org.piano.project-links.plist')
     add(PROJECT / 'image/piano-persist.sh', 'opt/piano/libexec/piano-persist', mode=0o755)
     add(PROJECT / 'image/org.piano.persist.plist', 'System/Library/LaunchDaemons/org.piano.persist.plist')
+    add(PROJECT / 'image/piano-securetoken-disable.sh', 'opt/piano/libexec/piano-securetoken-disable', mode=0o755)
+    add(PROJECT / 'image/org.piano.securetoken-disable.plist', 'System/Library/LaunchDaemons/org.piano.securetoken-disable.plist')
+    for kit_name in ('elden-keyboard', 'piano-unlock', 'wallpaper'):
+        kit_dir = PROJECT / 'userland' / kit_name
+        if kit_dir.is_dir():
+            for src in sorted(p for p in kit_dir.rglob('*') if p.is_file()):
+                add(src, f'opt/piano/share/{kit_name}/{src.relative_to(kit_dir).as_posix()}', mode=src.stat().st_mode & 0o777)
     add(PROJECT / 'image/org.piano.boot-healthy.plist', 'System/Library/LaunchAgents/org.piano.boot-healthy.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)

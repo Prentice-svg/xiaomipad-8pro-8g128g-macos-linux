@@ -19,11 +19,14 @@ static constexpr unsigned pdUp = 0x1fffffff;
 static struct Runtime {
     struct Service { template<class T> void setProperty(const char *, T) {} } *service = nullptr;
     McaTicket ticket{};
+    bool shutdownPending = false, verifyVbus = false;
+    uint64_t releasedAt = 0;
     bool up = true, joined = true, running = true, pumpBusy = false, supervised = false;
-    bool sleepHandover = false, sleepAllowCharge = false, wakeReset = false;
+    bool sleepHandover = false, sleepAllowCharge = false, wakeReset = false, sleepAttachedBefore = false;
     unsigned lock = 0, channel = 0, count = 0, events = 7, epoch = 1, controls = 0, dropped = 0;
     unsigned permitEpoch = 0, permitPd = 0, unsentRaise = 0, sleepIclMa = 0, sleepFccMa = 0, sleepEvent = 0;
 } runtime;
+static bool polledOnline = false;
 static struct Link {
     Sm8750ChargeContract contract{};
     unsigned epoch = 1, pd = 1;
@@ -36,14 +39,37 @@ static McaControl control;
 static McaPump mcaPump;
 static McaProtection lastHealth;
 static McaReadings lastMcaReadings;
-static bool hasLastMcaReadings, hasLastHealth, awake, controlChanged, cpBootOn;
+static bool hasLastMcaReadings, hasLastHealth, controlChanged, cpBootOn;
 static uint32_t lastMcaReadingsEvent, reviewedEvent, seenControls, floorEvent, reviewedGeneration, reviewedDrops;
 static uint64_t raiseUntil, floorUntil, directGaugeRefresh, reviewedAt, lastHealthAt, lastMcaReadingsAt, nowMs;
 
 static bool active() { return true; }
 static bool reviewing() { return true; }
 static uint64_t uptimeMs() { return nowMs; }
-static void keepAwake(bool value) { awake = value; }
+static constexpr unsigned kIOPMDriverAssertionCPUBit = 1, kIOPMDriverAssertionPreventSystemIdleSleepBit = 2;
+static constexpr unsigned kIOPMDriverAssertionLevelOn = 255;
+static uint64_t awake;
+static struct IOPMrootDomain {
+    uint64_t id = 0, serial = 100;
+    unsigned attempts = 0, releases = 0, mask = 0;
+    bool fail = false;
+    uint64_t createPMAssertion(unsigned bits, unsigned level, Runtime::Service *owner, const char *name) {
+        assert(bits == 0x03);
+        assert(!locked && !id && level == kIOPMDriverAssertionLevelOn);
+        assert(owner == runtime.service && !strcmp(name, "org.piano.driver.PianoPower.charging"));
+        ++attempts;
+        if (fail) return 0;
+        mask = bits;
+        return id = ++serial;
+    }
+    void releasePMAssertion(uint64_t held) {
+        assert(!locked && held && held == id);
+        ++releases;
+        id = mask = 0;
+    }
+} domain;
+struct IOService { static IOPMrootDomain *getPMRootDomain() { return &domain; } };
+#include "KeepAwake.inc"
 static void clearLastMcaReadings() { hasLastMcaReadings = false; }
 static void reportPolicy(McaDecision d) { decision = d; if (!d.safe) policy.invalidate(); }
 static void inspectGuardLocked(McaInput::GuardRead, unsigned) {}
@@ -56,8 +82,18 @@ static void IOLockWakeup(unsigned, bool *, bool) {}
 static void IOLog(const char *, ...) {}
 static void signal() {}
 static constexpr int kMillisecondScale = 1, THREAD_UNINT = 0, THREAD_TIMED_OUT = 1, kOSBooleanTrue = 1;
-static void clock_interval_to_deadline(unsigned, int, uint64_t *deadline) { *deadline = 0; }
-static int IOLockSleepDeadline(unsigned, bool *, uint64_t, int) { return THREAD_TIMED_OUT; }
+static unsigned waitBudget;
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = waitBudget = ms; }
+static void (*onWait)();
+static int IOLockSleepDeadline(unsigned lock, bool *, uint64_t deadline, int) {
+    if (!onWait) return THREAD_TIMED_OUT;
+    assert(deadline == 10000);
+    IOLockUnlock(lock);
+    onWait();
+    onWait = nullptr;
+    IOLockLock(lock);
+    return 0;
+}
 
 static uint8_t packet[276];
 static bool deferCheck;
@@ -97,6 +133,8 @@ static void exchange(unsigned prop, unsigned value, bool reject = false, bool re
 }
 
 static void reset() {
+    keepAwake(false);
+    controlChanged = false;
     runtime = {};
     session = {};
     seenControls = 0;
@@ -119,6 +157,70 @@ static void reset() {
         lastHealth.pack[i].voltageMv = 4031;
         lastHealth.pack[i].tempDeciC = 300;
     }
+}
+
+static void assertionLifetime() {
+    reset();
+    Runtime::Service service;
+    runtime.service = &service;
+    keepAwake(true);
+    const auto held = awake;
+    keepAwake(true);
+    assert(held && awake == held && domain.attempts == 1 && domain.mask == 3);
+    workerExit();
+    keepAwake(false);
+    assert(!awake && !domain.mask && domain.releases == 1);
+
+    decision = {"step", 500, 500, true};
+    domain.fail = true;
+    assert(!serviceControl(nowMs, true) && !awake && !control.busy() && !pbat_le32(packet));
+    assert(domain.attempts == 2 && !domain.mask && domain.releases == 1);
+    domain.fail = false;
+
+    // No control change when a requested FCC cannot be raised at the 100 mA floor.
+    decision = {"fcc", 500, 0, true};
+    decision.fcc = 1000;
+    assert(!serviceControl(nowMs, true) && !control.dirty());
+    assert(domain.attempts == 3 && !awake && !domain.mask && domain.releases == 2);
+
+    lastMcaReadings.type = PIANO_CHG_T_SDP;
+    for (auto &pack : lastHealth.pack) pack.currentMa = -200;
+    decision = {"step", 500, 500, true};
+    exchange(kPropIcl, 500);
+    const auto sdp = awake;
+    assert(sdp && domain.mask == 3 && control.dirty());
+    session.contract.connected = session.contract.sink = 0;
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    assert(awake == sdp);
+    exchange(kPropIcl, 100, false, true);
+    assert(!serviceControl(nowMs, true) && !runtime.supervised && !awake && !domain.mask);
+    runtime.service = nullptr;
+
+    reset();
+    assert(control.startPumpOp(kPropIcl, 100, true));
+    submit(kPropIcl, 100);
+    assert(control.pumpUnresolved() && !control.dirty() && awake && domain.mask == 3);
+    respond(100);
+    assert(!serviceControl(nowMs, true) && !control.pumpUnresolved() && !awake);
+}
+
+static void offlineBoardWriteTimeout() {
+    reset();
+    mcaPump.init(false, true); // Board setup without pump gauge publication.
+    submit(kPropCpState, 1);
+    assert(runtime.ticket.possible && runtime.supervised && awake && domain.mask == 3);
+    const auto releases = domain.releases;
+    memset(packet, 0, sizeof packet); // Link lost without an ACK.
+    runtime.up = false;
+    nowMs += 3100;
+    assert(serviceControl(nowMs, false) && control.pumpUnresolved());
+    assert(runtime.supervised && awake && domain.mask == 3);
+    // The next pass consumes the timed-out write, even while offline.
+    assert(!serviceControl(nowMs, false) && !control.pumpUnresolved());
+    assert(!runtime.supervised && !awake && !domain.mask);
+    for (unsigned i = 0; i < 1000; ++i) assert(!serviceControl(++nowMs, false));
+    assert(!runtime.supervised && !awake && !domain.mask && domain.releases == releases + 1);
 }
 
 static void enterSleep() {
@@ -398,6 +500,8 @@ static void repeatSleepRecovery(bool hv) {
         exchange(kPropChgEnable, 0);
         assert(control.isBypassOwned());
     }
+    const auto held = awake;
+    assert(held && domain.mask == 3);
     const auto start = nowMs;
     enterSleep();
     submit(hv ? kPropPdFixed : kPropChgEnable, hv ? 5000 : 1);
@@ -412,6 +516,7 @@ static void repeatSleepRecovery(bool hv) {
     assert(nowMs == start + 2601 && !control.isHvOwned() && !control.isBypassOwned());
     assert(control.due(nowMs) && !control.writing() && control.expected() == 500);
     assert(runtime.supervised && control.dirty() && control.sleepFaulted());
+    assert(awake == held);
     rollbackIcl(500);
     checkRetiredSleep();
     assert(!runtime.sleepHandover && !control.sleepFaulted() && !control.sleepHandedOver());
@@ -509,6 +614,7 @@ static void sleepRaiseTimeout() {
     c.source_pdo[0] = ((5000u / 50u) << 10) | (3000u / 10u);
     decision = {"step", 3000, 500, true};
     submit(kPropIcl, 500);
+    const auto held = awake;
     enterSleep();
     assert(serviceControl(nowMs, true) && control.isSleepHandover());
     respond(500);
@@ -518,11 +624,12 @@ static void sleepRaiseTimeout() {
     memset(packet, 0, sizeof packet); // no ACK
     nowMs += 3000;
     exchange(kPropIcl, 500, false, true);
+    assert(held && held == awake && domain.mask == 3);
     assert(runtime.supervised && control.dirty() && control.sleepFaulted());
     exchange(kPropIcl, 100);
     exchange(kPropIcl, 100, false, true);
     exchange(kPropFcc, 500);
-    assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+    assert(!serviceControl(nowMs, true) && !awake && !runtime.supervised && !control.dirty());
 }
 
 static void sleepSourceChanges() {
@@ -574,6 +681,7 @@ static void sleepSourceChanges() {
         exchange(kPropFcc, 2000);
         submit(kPropIcl, 2000);
         assert(!floorEvent && runtime.ticket.event == runtime.sleepEvent);
+        assert(awake && domain.mask == 3);
         if (changed) ++runtime.events;
         respond(2000);
         if (changed) {
@@ -583,11 +691,129 @@ static void sleepSourceChanges() {
             exchange(kPropIcl, 100, false, true);
             exchange(kPropFcc, 500);
         } else assert(control.sleepHandedOver());
-        assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+        assert(!serviceControl(nowMs, true) && !awake && !runtime.supervised && !control.dirty());
     }
 }
 
+static void raisePps() {
+    reset();
+    control.syncAfterPump(500);
+    decision = {"pps-ask", 2500, 0, true};
+    decision.askHvKind = HvKind::Pps;
+    decision.ppsWord = encodePpsWord(9000, 2150);
+    exchange(kPropPps, decision.ppsWord);
+    control.confirmHv(nowMs);
+}
+
+enum class Release { Voltage, Disconnect, Source, Timeout };
+template<Release outcome> static void pendingLowerAck() {
+    // LowerHv is already in flight when shutdown starts. Dispatch its ACK
+    // before the first worker pass that sees pdStop.
+    raisePps();
+    decision.fault = true;
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    submit(kPropPdFixed, 5000);
+    assert(control.isHvOwned() && !runtime.pumpBusy);
+    Runtime::Service service;
+    runtime.service = &service;
+    onWait = [] {
+        respond(5000);
+        assert(!control.isHvOwned() && !serviceControl(nowMs, true));
+        assert(runtime.shutdownPending && runtime.verifyVbus && runtime.releasedAt == nowMs);
+        shutdownVoltageLocked(nowMs, 5000000);
+        shutdownVoltageLocked(nowMs + 1, 9000000);
+        assert(runtime.shutdownPending);
+        if (outcome == Release::Voltage) {
+            shutdownVoltageLocked(nowMs + 2, 5000000);
+        } else if (outcome != Release::Timeout) {
+            auto &c = session.contract;
+            c.connected = outcome == Release::Source;
+            c.sink = 0;
+            c.notify_pending = 1;
+            assert(!serviceControl(nowMs, true) && runtime.shutdownPending);
+            c.notify_pending = 0;
+            c.updated_ms = ++nowMs;
+            assert(!serviceControl(nowMs, true) && !runtime.shutdownPending);
+        }
+    };
+    assert(quiesceMca(Quiesce::Shutdown) == (outcome != Release::Timeout));
+    assert(!onWait && !runtime.shutdownPending);
+    chargeConfig.setPdStop(false);
+}
+
+static void shutdownSession() {
+    pendingLowerAck<Release::Voltage>();
+    pendingLowerAck<Release::Disconnect>();
+    pendingLowerAck<Release::Source>();
+    pendingLowerAck<Release::Timeout>();
+
+    raisePps();
+    chargeConfig.setPdStop(true);
+    runtime.shutdownPending = true;
+    beginQuiesceLocked(true);
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    exchange(kPropPdFixed, 5000);
+    assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+    assert(runtime.shutdownPending && runtime.releasedAt == nowMs);
+    shutdownVoltageLocked(nowMs, 5000000);
+    shutdownVoltageLocked(nowMs + 1, 9000000);
+    shutdownVoltageLocked(nowMs + 2, 0);
+    assert(runtime.shutdownPending);
+    shutdownVoltageLocked(nowMs + 3, 5000000);
+    assert(!runtime.shutdownPending);
+    assert(!serviceControl(nowMs + 1000, true) && !pbat_le32(packet));
+    chargeConfig.setPdStop(false);
+
+    // A stale unsupervised snapshot cannot satisfy a new shutdown request.
+    reset();
+    Runtime::Service service;
+    runtime.service = &service;
+    assert(!quiesceMca(Quiesce::Shutdown));
+    assert(waitBudget == 10000 && chargeConfig.snapshot().pdStop && !runtime.shutdownPending);
+    assert(!runtime.running && !runtime.sleepHandover);
+    chargeConfig.setPdStop(false);
+}
+
 static void bypassFailures() {
+    // The actual worker consumes the review before the wire ACK. Neither
+    // that review nor an expired replacement can authorize 0x2003=1.
+    for (unsigned expiry : {0u, 1u, 2u}) {
+        reset();
+        control.syncAfterPump(500, 4000);
+        lastMcaReadings.icl = 500;
+        decision = {"thermal", 1500, 0, true};
+        decision.wantBypass = true;
+        decision.bypassReason = "thermal";
+        exchange(kPropChgEnable, 0);
+        McaDecision resume{"warm", 1500, 0, true};
+        resume.fcc = 1500;
+        decision = resume;
+        exchange(kPropFcc, 1500);
+        assert(decision.buckOffered && !decision.fcc && control.fccCurrent() == 1500);
+        assert(!serviceControl(nowMs, true) && control.isBypassOwned());
+        decision = resume;
+        if (expiry == 1) {
+            raiseUntil = nowMs;
+            assert(!serviceControl(nowMs, true) && control.isBypassOwned());
+            assert(!decision.safe && !strcmp(decision.reason, "expired"));
+        } else if (expiry == 2) {
+            raiseUntil = nowMs + 10;
+            deferCheck = true;
+            submit(kPropChgEnable, 1);
+            nowMs = raiseUntil;
+            assert(!checkWrite(packet, sizeof(packet), 0) && control.isBypassOwned());
+            deferCheck = false;
+            memset(packet, 0, sizeof packet);
+        } else {
+            exchange(kPropChgEnable, 1);
+            assert(!control.isBypassOwned());
+        }
+    }
+
     // Replay the stale mixed grants seen at the floor and immediately after
     // PPS settles. A NACK must consume the grant even inside transition grace.
     for (bool high : {false, true}) {
@@ -630,7 +856,50 @@ static void bypassFailures() {
         assert(!serviceControl(nowMs, true) && !runtime.sleepHandover && !runtime.supervised);
         assert(control.sleepPlan().faultWithdraw && !control.sleepFaulted());
         assert(!control.dirty() && control.expected() == 100);
-        assert(quiesceMca(true));
+        assert(quiesceMca(Quiesce::Remove));
+    }
+}
+
+static void contractWakeTimeline() {
+    enum Scenario { Continuous, Restart, Swap };
+    for (auto scenario : {Continuous, Restart, Swap}) {
+        reset();
+        auto &c = session.contract;
+        c.version = 0x120;
+        c.pd = c.connector = 1;
+        c.rdo = 0x130280a0;
+        const auto service = session.epoch, generation = c.generation;
+        enterSleep();
+        nowMs += 100;
+        if (scenario == Restart) {
+            session.epoch = ++runtime.epoch;
+            sm8750_contract_link(&c, true);
+        } else if (scenario == Swap) {
+            notifySource();
+            uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{}, rep[64]{};
+            assert(sm8750_contract_next(&c, nowMs, req));
+            pbat_put32(rep, SM8750_CONTRACT_OWNER);
+            pbat_put32(rep + 4, 1);
+            pbat_put32(rep + 8, SM8750_CONTRACT_READ);
+            rep[12] = 0x20;
+            rep[13] = 1;
+            pbat_put32(rep + 16, 1u << 1);
+            assert(sm8750_contract_receive(&c, ++nowMs, rep, sizeof rep) == 2);
+            mcaPump.observeSource(c);
+            assert(c.connector_event);
+        }
+        session.contractRefresh = nowMs + 2000;
+        wake();
+        assert(!runtime.wakeReset && !session.contractRefresh && runtime.events != reviewedEvent);
+        assert((session.epoch != service) == (scenario == Restart));
+        assert((c.generation != generation) == (scenario != Continuous));
+        assert(bool(c.status_valid) == (scenario == Continuous));
+        assert(!c.status_valid || c.rdo == 0x130280a0);
+        sm8750_contract_refresh(&c);
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        assert(sm8750_contract_next(&c, nowMs, req));
+        assert(c.stage == (scenario == Restart ? Sm8750ContractProbe : Sm8750ContractStatus));
+        assert(!sm8750_contract_next(&c, nowMs, req));
     }
 }
 }

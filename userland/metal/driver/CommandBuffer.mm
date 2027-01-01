@@ -97,7 +97,7 @@
     [self encodeSignalEvent:event value:value];
 }
 - (void)encodeSignalEventScheduled:(id<MTLSharedEvent>)event value:(uint64_t)value {
-    [self addScheduledHandler:^(id<MTLCommandBuffer>) { event.signaledValue = value; }];
+    [super addScheduledHandler:^(id<MTLCommandBuffer>) { event.signaledValue = value; }];
 }
 REFUSED_OBJECT(debugCommandEncoder)
 REFUSED(encodeConditionalAbortEvent:(id<MTLEvent>)event)

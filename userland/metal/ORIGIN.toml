@@ -1,13 +1,2 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Previously imported from https://github.com/yzddmr6/onepluspad-2pro-macos
-# at b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9 (userland/metal).
-url = "https://github.com/yzddmr6/TurnipMetal"
-commit = "39d81f482b9b9487c342f113470ca6cd59a47a90"
-license = "BSD-2-Clause-Patent AND MIT"
-source_root = ""
-paths = ["backend", "compiler", "driver", "mesa", "shader_abi.h"]
-# nir_commands.h stays under mesa/ locally. Local 0057 combines upstream 0057–0059 with the truncation guard.
-# Memoryless pool backport from https://github.com/yzddmr6/TurnipMetal/pull/26
-# at 4355919174691e504b827e4a3a649749439a24b4.
-# Piano keeps its bundle ID, board includes and memoryless pool. Validate atomic loads and stores
-# alongside RMW operations and check compressed resolves after the final store action is known.
+# Upgraded to TurnipMetal v1.2.0 (https://github.com/yzddmr6/TurnipMetal, commit 13d1782c909ceb9c2be45ab45d6e3fd8f5826193)

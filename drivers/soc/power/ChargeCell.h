@@ -245,6 +245,10 @@ struct Cell {
             stallRetries = 0;
             return false;
         }
+        if (s.ma < -stallMa) {
+            stallTiming = false;
+            return false;
+        }
         if (!stallTiming) {
             stallTiming = true;
             stallSince = now;

@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Doubles for the tests of Sm8750Gpu/core: the IOKit memory the core uses, and the machine below it (RAM, the SMMU's walk and TLB, a CP
- * that runs the ring). Authored, not XNU headers. */
+/* Doubles for the kernel tests: the IOKit memory the core uses, and the RAM below it. Authored, not XNU headers. */
 #ifndef GPU_HOST_H
 #define GPU_HOST_H
 #include <algorithm>
@@ -72,6 +71,7 @@ inline Ram ram;
 /* A VM object. */
 struct Pages {
     static inline Pages *newest;                       /* the last one made */
+    static inline std::vector<const Pages *> wirings;  /* what was wired, one after another */
     uint8_t *bytes;
     std::vector<uint64_t> physical;
     unsigned wired=0;
@@ -126,7 +126,7 @@ public:
     {
         if(pages->refused)return kIOReturnNoMemory;
         if(pages->read_only && (d?d:direction_)!=kIODirectionOut)return kIOReturnNotWritable;
-        ++pages->wired;
+        if(!pages->wired++)Pages::wirings.push_back(pages.get());
         pages->populate();
         return kIOReturnSuccess;
     }

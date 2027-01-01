@@ -14,11 +14,12 @@ ESP_DEV="${PIANO_ESP_DEV:-/dev/sda35}"
 ESP_DISK="${PIANO_ESP_DISK:-/dev/sda}"
 BOOT_BIN=""
 EXPECTED_SHA=""
+UPDATE_PREV=0
 
 usage() {
   cat <<'EOF'
 Usage:
-  update-from-github.sh --installer <installer.img> [--boot-bin <BOOT.BIN> --sha256 <hex>] [--serial <id>]
+  update-from-github.sh --installer <installer.img> [--boot-bin <BOOT.BIN> --sha256 <hex>] [--update-prev] [--serial <id>]
   update-from-github.sh --check-only [--repo <owner/repo>]
 
 Options:
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --sha256) EXPECTED_SHA="$2"; shift 2 ;;
     --serial) SERIAL="$2"; shift 2 ;;
     --repo) REPO="$2"; shift 2 ;;
+    --update-prev) UPDATE_PREV=1; shift ;;
     --check-only) CHECK_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
@@ -130,14 +132,21 @@ if [[ -z "$MODEM" ]]; then
 fi
 echo "Installer serial ready: $MODEM"
 
-PYTHONPATH="$ROOT_DIR/tools/installer" python3 - "$MODEM" "$ESP_DEV" "$ESP_DISK" "$BOOT_BIN" "$ACTUAL_SHA" <<'PY'
+PYTHONPATH="$ROOT_DIR/tools/installer" python3 - "$MODEM" "$ESP_DEV" "$ESP_DISK" "$BOOT_BIN" "$ACTUAL_SHA" "$UPDATE_PREV" <<'PY'
 import sys
 from pathlib import Path
 from transport import Serial
 from esp import Esp
 
-modem, dev, disk, boot_file, want_sha = sys.argv[1:6]
+modem, dev, disk, boot_file, want_sha, update_prev_arg = sys.argv[1:7]
+update_prev = (update_prev_arg == '1')
 ch = Serial(modem)
+
+# Verify target ESP partition is actually esp_piano (never blindly overwrite an unknown partition)
+part_label = ch.run(f'blkid -s PARTLABEL -o value {dev} 2>/dev/null || true').strip()
+if part_label and part_label != 'esp_piano':
+    raise SystemExit(f'Refusing {dev}: expected PARTLABEL=esp_piano, got {part_label!r}')
+
 esp = Esp(ch, dev, disk)
 ch.upload(Path(boot_file), '/run/BOOT.BIN.NEW')
 if esp._checksum('/run/BOOT.BIN.NEW') != want_sha:
@@ -145,9 +154,19 @@ if esp._checksum('/run/BOOT.BIN.NEW') != want_sha:
 
 with esp.mount_rw():
     old_sha = esp._checksum('/run/esp/EFI/DARWIN/BOOT.BIN')
-    ch.run('cp /run/esp/EFI/DARWIN/BOOT.BIN /run/esp/EFI/DARWIN/BOOT.PREV.BIN && sync')
-    if esp._checksum('/run/esp/EFI/DARWIN/BOOT.PREV.BIN') != old_sha:
-        raise SystemExit('Backup BOOT.PREV.BIN readback mismatch')
+    prev_exists = ch.run('[ -s /run/esp/EFI/DARWIN/BOOT.PREV.BIN ] && echo yes || echo no').strip() == 'yes'
+    if not prev_exists or update_prev:
+        ch.run('cp /run/esp/EFI/DARWIN/BOOT.BIN /run/esp/EFI/DARWIN/BOOT.PREV.BIN && sync')
+        if esp._checksum('/run/esp/EFI/DARWIN/BOOT.PREV.BIN') != old_sha:
+            raise SystemExit('Backup BOOT.PREV.BIN readback mismatch')
+        # Sync BOOT.PREV.ID from VERSION's root_code_sha256 so DarwinPrevCompat auto-fallback matches
+        ch.run(
+            "if [ -f /run/esp/EFI/DARWIN/VERSION ]; then "
+            "rc=$(awk -F= '/^root_code_sha256=/{print $2; exit}' /run/esp/EFI/DARWIN/VERSION); "
+            "[ -n \"$rc\" ] && printf '%s\n' \"$rc\" > /run/esp/EFI/DARWIN/BOOT.PREV.ID; fi; sync"
+        )
+    else:
+        print('Preserving existing BOOT.PREV.BIN / BOOT.PREV.ID (pass --update-prev to overwrite)')
     ch.run('cp /run/BOOT.BIN.NEW /run/esp/EFI/DARWIN/BOOT.BIN.NEW && sync')
     if esp._checksum('/run/esp/EFI/DARWIN/BOOT.BIN.NEW') != want_sha:
         raise SystemExit('ESP temp file readback mismatch')

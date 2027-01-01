@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <iterator>
 #include <vector>
-#include "../mesa/nir_commands.h"
+#include "../nir_commands.h"
 #include "builders.h"
 #include "gpu_abi.h"
 #include "steps.h"
@@ -291,13 +291,11 @@ void print(const char *name, unsigned index, std::span<const uint8_t> bytes) {
     printf("};\n");
 }
 
-size_t print(unsigned index, struct ir3_shader_variant *shader) {
+size_t print(unsigned index, const struct ir3_shader_variant *shader) {
     struct blob blob;
     blob_init(&blob);
     ir3_blob_write writer{&blob};
-    const ir3_shader_variant *variant = shader;
-    writer.variant(variant);
-    ralloc_free(shader);
+    writer.variant(shader);
     print("tu_builtin_shader", index, {blob.data, blob.size});
     const size_t size = blob.size;
     blob_finish(&blob);
@@ -324,26 +322,22 @@ size_t printStep(struct tu_compiler &compiler, unsigned index, void (*work)(cons
     stages[MESA_SHADER_COMPUTE] = nir;
     tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
     tu_preprocess_nir(&compiler, nir, &keys[MESA_SHADER_COMPUTE]);
-    if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS) {
-        if (compiled[MESA_SHADER_COMPUTE]) tu_shader_free(compiled[MESA_SHADER_COMPUTE], compiler.alloc);
+    if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
         return 0;
-    }
-    const size_t size = print("adreno_step", index, compiled[MESA_SHADER_COMPUTE]);
-    tu_shader_free(compiled[MESA_SHADER_COMPUTE], compiler.alloc);
-    return size;
+    return print("adreno_step", index, compiled[MESA_SHADER_COMPUTE]);
 }
 
 bool printBuilders(const struct tu_compiler &compiler, uint32_t threads) {
-    struct Size { size_t key, data; };
-    std::vector<Size> sizes;
+    std::vector<size_t> keys, sizes;
     const bool compiled = builders::compile(compiler, threads, [&](std::span<const uint8_t> key, struct tu_shader *shader) {
-        const unsigned count = sizes.size();
-        print("adreno_builder_key", count, key);
-        sizes.push_back({key.size(), print("adreno_builder", count, shader)});
+        const size_t index = keys.size();
+        print("adreno_builder_key", unsigned(index), key);
+        keys.push_back(key.size());
+        sizes.push_back(print("adreno_builder", unsigned(index), shader));
     });
     printf("[[maybe_unused]] static const struct { const uint8_t *key; size_t keySize; const uint8_t *data; size_t size; } adreno_builders[] = {\n");
-    for (unsigned i = 0; i < sizes.size(); i++)
-        printf("{adreno_builder_key_%u, %zu, adreno_builder_%u, %zu},\n", i, sizes[i].key, i, sizes[i].data);
+    for (size_t i = 0; i < keys.size(); i++)
+        printf("{adreno_builder_key_%zu, %zu, adreno_builder_%zu, %zu},\n", i, keys[i], i, sizes[i]);
     printf("};\n");
     return compiled;
 }
@@ -376,15 +370,11 @@ int main() {
     static_assert(std::size(steps) == size_t(adreno::Step::Count));
     size_t bytes[std::size(steps)];
     for (unsigned i = 0; i < std::size(steps); i++)
-        if (!(bytes[i] = printStep(compiler, i, steps[i]))) {
-            tu_compiler_finish(&compiler);
+        if (!(bytes[i] = printStep(compiler, i, steps[i])))
             return 1;
-        }
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_steps[] = {\n");
     for (unsigned i = 0; i < std::size(steps); i++)
         printf("{adreno_step_%u, %zu},\n", i, bytes[i]);
     printf("};\n");
-    const bool ok = printBuilders(compiler, info.threadsize_base);
-    tu_compiler_finish(&compiler);
-    return ok ? 0 : 1;
+    return printBuilders(compiler, info.threadsize_base) ? 0 : 1;
 }

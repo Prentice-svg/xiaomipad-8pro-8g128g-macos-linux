@@ -2,7 +2,7 @@
 // Tells listeners when shared events reach values, however many wait: one thread sleeps in the kernel for as many events as one call can
 // name, each at the lowest value someone wants to hear of, and there are more threads only for more events than that. A thread nobody has
 // anything to hear from sleeps outside of the kernel, where the GPU's work does not wake it. KERNEL has the events and the sleep;
-// tests/metal/notifications.cpp has its own.
+// tests/notifications.cpp has its own.
 #pragma once
 #include <algorithm>
 #include <condition_variable>

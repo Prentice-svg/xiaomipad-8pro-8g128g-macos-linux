@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Finishes the work of a queue in the order it was submitted, whoever finds it done: a thread that waits for some, up to that, or else
 // the queue's own thread, which always waits for the next submission. TIMELINE says how far the GPU has come, and WORK is a command
-// buffer with the queue's value once it is done; tests/metal/retirement.cpp has its own of both.
+// buffer with the queue's value once it is done; tests/retirement.cpp has its own of both.
 #pragma once
 #include <algorithm>
 #include <condition_variable>

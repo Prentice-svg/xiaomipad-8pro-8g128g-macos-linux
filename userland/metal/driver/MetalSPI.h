@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What the driver uses of Metal.framework beyond its public headers: the _MTL* classes it derives from, macOS 27.3. A base class answers
-// most of its protocol, not all of it; tests/metal/driver_contract.py lists what is left to a driver.
+// most of its protocol, not all of it; tests/driver_contract.py lists what is left to a driver.
 #pragma once
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>

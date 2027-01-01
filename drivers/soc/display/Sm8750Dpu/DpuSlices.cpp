@@ -1157,7 +1157,6 @@ void coldInit()
     gColdVotes.lock = &sm8750_mm_votes_owner;
     gColdVotes.tag = kMmTagDisplay;
     gColdVotes.client = SM8750_MM_DISPLAY;
-    gColdVotes.bound_ms = 100;
     gColdVotes.floor[SM8750_MM_MMCX] = kMmcxNeed;
     gColdVotes.ops = &gColdMmOps;
     const uint32_t need[SM8750_MM_RESOURCES] = {0, kMmcxNeed, 0};
@@ -1166,6 +1165,7 @@ void coldInit()
          gColdVotes.level[SM8750_MM_MMCX], gColdVotes.count);
     if (rc) why = "the display's MMCX vote failed";
   }
+  if (gService) gService->setProperty("sm8750-dpu-power-down", why ? why : "ready");
   if (why) {
     note("cold: sm8750-dpu-cold=%u off: %s", gColdConfigured, why);
     gColdConfigured = 0;

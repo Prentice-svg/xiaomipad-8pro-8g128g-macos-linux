@@ -13,6 +13,7 @@
 //   - the sensor tables' header (generated from data/camera by the build) against data/camera/MANIFEST's counts.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
 #include "CameraPower.h"
+#include "CameraLiveArbiter.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraStream.h"
@@ -180,6 +181,8 @@ struct Board {
   uint64_t now = 0;
   unsigned loads = 0, stores = 0, quietStores = 0, cciStarts = 0;
   // injections
+  unsigned mclkConfigWrites = 0;
+  bool mclkDropOut = false, mclkLateOut = false, mclkLateUser = false;
   bool titanStuck = false, rearAbsent = false, frontAbsent = false, sdaStuck = false, pllNoLock = false;
   bool requireMxc = false, mxcVoted = false;   // CAMCC stalls without MXC (the tablet's case is unknown: the strict model)
   uint16_t rearId = 0x38e1, frontId = 0x5632;
@@ -442,6 +445,14 @@ struct Board {
   uint32_t rd(uint64_t pa)
   {
     ++loads;
+    if (pa == kMclkCc + kMclkPll + kPllRivianUserCtl && mclkLateUser && (v(kMclkCc + kMclkPll) & kPllOutctrl)) {
+      mclkLateUser = false;
+      return 0;
+    }
+    if (pa == kMclkCc + kMclkPll && mclkLateOut && (v(pa) & kPllOutctrl)) {
+      mclkLateOut = false;
+      return v(pa) & ~kPllOutctrl;
+    }
     if (const char *g = gate(pa)) {
       violations.push_back(std::string("load stalled: ") + g);
       return 0xffffffffu;
@@ -708,12 +719,17 @@ struct Board {
       r[pa] = x;
       return;
     }
+    if (pa >= kMclkCc + kMclkPll + 0x10 && pa <= kMclkCc + kMclkPll + 0x28 && pa != kMclkCc + kMclkPll + kPllRivianUserCtl) {
+      ++mclkConfigWrites;
+      CHECK(!(v(kMclkCc + kMclkPll) & kPllResetN));
+    }
+    if (pa == kMclkCc + kMclkPll && mclkDropOut && (value & kPllOutctrl)) return;
     if (pa == kMclkCc + kMclkPll || pa == kMclkCc + kMclkPll + 4) {
       r[pa] = value;
       const uint32_t mode = v(kMclkCc + kMclkPll), op = v(kMclkCc + kMclkPll + 4);
       const bool lock = (mode & 4u) && (op & 1u) && v(kMclkCc + kMclkPll + kPllRivianL) == 0x32 &&
                         v(kMclkCc + kMclkPll + 0x1c) == 0x12000000 && !pllNoLock && mclkXo();
-      r[kMclkCc + kMclkPll] = (mode & ~kPllLockDet) | (lock ? kPllLockDet : 0);
+      r[kMclkCc + kMclkPll] = (mode & ~0xc0000000u) | (lock ? 0xc0000000u : 0);
       return;
     }
     r[pa] = value;
@@ -1597,6 +1613,10 @@ struct TestOps {
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
   int vrm(unsigned rail, const VrmCmd *cmds, unsigned n) { return b.vrm(rail, cmds, n); }
+  unsigned settlingRail = kRailCount, offReads = 0;
+  uint64_t firstOffUs = 0;
+  uint8_t stuckEnable = 0;
+  bool stuckReady = false, failSecondRead = false;
   int pmic(unsigned rail, RailState &r)
   {
     r = RailState();
@@ -1609,6 +1629,12 @@ struct TestOps {
     r.mv = uint16_t(vs[0] | vs[1] << 8);
     r.mode = me[0];
     r.en = me[1];
+    if (rail == settlingRail && !r.en) {
+      if (++offReads == 1) firstOffUs = nowUs();
+      if (failSecondRead && offReads == 2) return -5;
+      r.status = stuckReady || nowUs() - firstOffUs < 1000 ? 0x87 : 0x03;
+      r.en = stuckEnable;
+    }
     r.read = true;
     return 0;
   }
@@ -1862,6 +1888,24 @@ static void testRearMclk24()
   CHECK(!(r.b.v(kMclkCc + kMclkPll) & kPllOutctrl) && r.b.v(kMclkCc + kMclkPll + 4) == 0);
   CHECK(r.b.v(kMclkCc + mclkRcg(1) + 4) == 0);
   CHECK(r.b.v(kMclkCc + kMclkPll + kPllRivianL) == 0x32 && r.b.v(kMclkCc + kMclkPll + 0x1c) == 0x12000000);
+  const uint64_t pll = kMclkCc + kMclkPll;
+  const unsigned coldWrites = r.b.mclkConfigWrites;
+  CHECK(coldWrites == 6);
+  for (unsigned cycle = 2; cycle <= 6; ++cycle) {
+    r.b.mclkLateOut = cycle == 3; // first post-lock MODE still reads c0000006
+    r.b.mclkLateUser = cycle == 4;
+    const SensorResult warm = r.run(Sensor::rear, po);
+    CHECK(warm.idOk && warm.cleanOff && warm.mclkHz == 24000000 && !r.b.mclkLateOut && !r.b.mclkLateUser);
+    CHECK(r.b.mclkConfigWrites == coldWrites && r.b.v(pll) == 6 && !r.b.v(pll + kPllOpmode));
+  }
+  r.b.r[pll + kPllRivianL] = 0x20;
+  r.b.r[pll + 0x18] = r.b.r[pll + 0x28] = 1;
+  const SensorResult repaired = r.run(Sensor::rear, po);
+  CHECK(repaired.idOk && repaired.cleanOff && r.b.mclkConfigWrites == coldWrites + 6);
+  CHECK(!r.b.v(pll + 0x18) && !r.b.v(pll + 0x28) && r.b.v(pll + kPllRivianL) == 0x32);
+  r.b.mclkDropOut = true;
+  const SensorResult stuck = r.run(Sensor::rear, po);
+  CHECK(!stuck.idOk && stuck.failedStep == -kStepMclk && stuck.cleanOff && r.b.v(pll) == 6);
   // 24 MHz from the settings level 2 programs.
   CHECK(rcgRate(960000000ull, 19u | 3u << 8 | 2u << 12, 1, 0xfc, 8) == 24000000ull);
   CHECK(rcgRate(kXoHz, 0, 0, 0, 8) == kXoHz);
@@ -3268,6 +3312,41 @@ static void testFocusFailSoft()
   }
 }
 
+static void testRailSettle()
+{
+  enum Case { transient, enabled, lowBit, ready, unreadable };
+  for (auto fault : {transient, enabled, lowBit, ready, unreadable}) {
+    for (unsigned rail = kRailRearVddd; rail <= kRailFrontDvdd; ++rail) {
+      if (fault != transient && rail != kRailRearVddd) continue;
+      L3Rig r;
+      StreamOptions opt;
+      opt.live = opt.pix = opt.rearFocus = true;
+      opt.pattern = false;
+      r.ops.liveLimit = 2;
+      r.ops.settlingRail = rail;
+      r.ops.stuckEnable = fault == enabled ? 0x80 : fault == lowBit ? 1 : 0;
+      r.ops.stuckReady = fault == ready;
+      r.ops.failSecondRead = fault == unreadable;
+      const auto res = r.run(rail < kRailFrontVddio ? Sensor::rear : Sensor::front, opt);
+      CHECK(res.bufferFreed && !res.failedStep && r.b.violations.empty());
+      CHECK(res.ok == (fault == transient) && res.cleanOff == res.ok);
+      CHECK(r.ops.offReads == (r.ops.stuckEnable ? 1u : 2u));
+      if (fault == ready) CHECK(r.ops.logIndex("checkpoint step=240 sensor=1 failure=VREG_OK timeout rail=ldoi1 status=87 en=00 sample=2") >= 0);
+      if (r.ops.stuckEnable) CHECK(r.ops.logIndex("checkpoint step=240 sensor=1 failure=EN_CTL nonzero rail=ldoi1") >= 0);
+      if (fault != transient) CHECK(r.ops.logIndex("checkpoint step=340 sensor=1 clean=0 power-clean=0") >= 0);
+      PianoCameraLiveStatus status{};
+      status.cleanOff = res.cleanOff;
+      LiveGate gate{};
+      gate.serving = true;
+      latchLiveUnsafe(gate.unsafe, status);
+      status.cleanOff = true;
+      latchLiveUnsafe(gate.unsafe, status);
+      CHECK(gate.unsafe == (fault != transient));
+      CHECK(admitLive(gate, LiveRing{}) == (fault == transient ? LiveAdmit::start : LiveAdmit::refuse));
+    }
+  }
+}
+
 static void testFocusGuards()
 {
   enum Case { off, front, gpio, externalVio, blind, vioVoteFailure, vioEnableTimeout, vioDisableFailure, cancelBeforeFrame };
@@ -4574,6 +4653,22 @@ static void testPixNotApplied()
 // RAW path then streams on the same hardware. The kernel turns pix off for the rest of the boot on such a failure.
 static void testPixFallback()
 {
+  for (unsigned fault : {0u, 1u, 2u, 3u}) {
+    L3Rig rig;
+    rig.ops.liveLimit = 5;
+    rig.b.pllNoLock = fault == 0;
+    rig.b.mclkDropOut = fault == 1;
+    rig.b.rearAbsent = fault == 2;
+    rig.b.pll0NoLock = fault == 3; // shared CAMCC PLL, same step as the TFE PLL
+    const StreamResult failed = rig.run(Sensor::rear, pixOptions());
+    CHECK(!failed.ok && failed.pix && failed.cleanOff && !rig.ops.pixFrames);
+    CHECK(failed.failedStep == -(fault == 3 ? kStepL3Pll : kStepL3Sensor));
+    CHECK(!shouldFallBackToRaw(failed, 0));
+    if (fault < 2) CHECK(failed.sensor.failure == Failure::pll && failed.sensor.failedStep == -kStepMclk);
+    rig.b.pllNoLock = rig.b.mclkDropOut = rig.b.rearAbsent = rig.b.pll0NoLock = false;
+    const StreamResult next = rig.run(Sensor::rear, pixOptions());
+    CHECK(next.ok && next.pix && next.cleanOff && rig.ops.pixFrames == 5);
+  }
   struct Case {
     const char *name;
     void (*inject)(Board &);
@@ -4595,6 +4690,7 @@ static void testPixFallback()
     const bool resetStuck = k.failure == StreamFailure::csidReset;
     if (!(failed.failedStep == -k.step && failed.failure == k.failure)) std::printf("  pix fallback %s: step %d\n", k.name, failed.failedStep);
     CHECK(!failed.ok && failed.pix && failed.failedStep == -k.step && failed.failure == k.failure && r.ops.pixFrames == 0);
+    CHECK(shouldFallBackToRaw(failed, 0) && !shouldFallBackToRaw(failed, 1));
     // (a failure before the frame memory's step never leased it)
     CHECK(failed.cleanOff && (failed.bufferFreed || k.step < kStepL3Memory) && r.b.liveAllocatedBytes == 0);
     if (!failed.cleanOff)
@@ -4796,6 +4892,7 @@ int main()
   testFocusSweep();
   testLiveFocus();
   testFocusFailSoft();
+  testRailSettle();
   testFocusGuards();
   testIsp();
   testLiveStream();

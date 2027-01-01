@@ -240,11 +240,6 @@ void A830Rings::noteFault(const A830WatchdogSample *sample)
     __atomic_store_n(&fault_,job,__ATOMIC_RELEASE);
 }
 
-bool A830Rings::faultedJob(unsigned ring,uint32_t seq) const
-{
-    const uint64_t job=uint64_t(ring)<<32|seq;
-    return __atomic_load_n(&fault_,__ATOMIC_ACQUIRE)==job && firstJob(ring)==job;
-}
 
 /* a8xx_preempt_trigger(). The GMU must not take the power between these writes. */
 IOReturn A830Rings::leave(unsigned to)

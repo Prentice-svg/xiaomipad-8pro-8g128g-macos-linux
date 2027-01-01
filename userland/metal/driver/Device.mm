@@ -7,7 +7,6 @@
 #import "GLDrawable.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
-#include "MemorylessPool.h"
 #import "Queue.h"
 #import "ResidencySet.h"
 #import "Sparse.h"
@@ -29,6 +28,11 @@
 #include <pthread.h>
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+// A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
+constexpr size_t memorylessKept = 4;
+constexpr std::chrono::seconds keptIdle(2);
 
 constexpr uint64_t isSpecial = uint64_t(1) << 63;      // in an MTLResourceID, where shaders do not look
 
@@ -81,8 +85,14 @@ void startThread(const char *name, std::function<void()> run) {
     adreno::Queue *_queue;                             // for work of the driver's own
     std::mutex _queueLock;
 
-    MemorylessPool<AdrenoMemory *> _memoryless;
-    dispatch_source_t _memoryPressure;
+    struct Idle {
+        AdrenoMemory *memory;
+        Clock::time_point since;
+    };
+    std::vector<Idle> _memoryless;                     // that no texture has, oldest first
+    std::mutex _memorylessLock;
+    std::atomic<bool> _trimming;
+    dispatch_source_t _pressure;
 }
 
 @synthesize registryID = _registryID, noMemory = _noMemory;
@@ -96,25 +106,11 @@ void startThread(const char *name, std::function<void()> run) {
     IOObjectRetain(accelerator);
     _accelerator = accelerator;
     IORegistryEntryGetRegistryEntryID(accelerator, &_registryID);
-    _memoryPressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-                                             DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-                                             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    if (_memoryPressure) {
-        __weak AdrenoDevice *weakSelf = self;
-        dispatch_source_set_event_handler(_memoryPressure, ^{
-            AdrenoDevice *strongSelf = weakSelf;
-            if (strongSelf) [strongSelf drainMemoryless];
-        });
-        dispatch_resume(_memoryPressure);
-    }
+    _pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(_pressure, ^{ [self trim:{}]; });
+    dispatch_resume(_pressure);
     return self;
-}
-
-- (void)dealloc {
-    if (_memoryPressure) dispatch_source_cancel(_memoryPressure);
-    // AdrenoMemory uses its unretained device during destruction.
-    _memoryless.drain();
-    if (_accelerator) IOObjectRelease(_accelerator);
 }
 
 - (MTLCompiler *)compiler { return _compiler; }
@@ -160,26 +156,55 @@ void startThread(const char *name, std::function<void()> run) {
 }
 
 - (AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size {
-    if (AdrenoMemory *memory = _memoryless.take(size.size)) return memory;
+    {
+        std::lock_guard lock(_memorylessLock);
+        auto best = _memoryless.end();
+        for (auto one = _memoryless.begin(); one != _memoryless.end(); ++one) {
+            const uint64_t bytes = one->memory->_allocation.bytes;
+            if (bytes >= size.size && bytes <= 2 * size.size && (best == _memoryless.end() || bytes < best->memory->_allocation.bytes)) best = one;
+        }
+        if (best != _memoryless.end()) {
+            AdrenoMemory *memory = best->memory;
+            _memoryless.erase(best);
+            return memory;
+        }
+    }
     return [AdrenoMemory allocate:size.size alignment:size.align options:MTLResourceStorageModeMemoryless tracked:true device:self];
 }
 
 - (void)giveMemoryless:(AdrenoMemory *)memory {
-    if (const auto delay = _memoryless.give(memory, memory->_allocation.bytes)) [self trimMemorylessAfter:*delay];
+    std::vector<Idle> old;                             // freed without the lock
+    {
+        std::lock_guard lock(_memorylessLock);
+        _memoryless.push_back({memory, Clock::now()});
+        if (_memoryless.size() > memorylessKept) {
+            old.push_back(_memoryless.front());
+            _memoryless.erase(_memoryless.begin());
+        }
+    }
+    [self trimLater];
 }
 
-- (void)drainMemoryless {
-    _memoryless.drain();
+// Lets go of what has been idle for so long. True if there is more.
+- (bool)trim:(std::chrono::nanoseconds)age {
+    std::vector<Idle> old;                             // freed without the lock
+    bool more;
+    {
+        std::lock_guard lock(_memorylessLock);
+        const auto kept = std::ranges::find_if(_memoryless, [latest = Clock::now() - age](const Idle &one) { return one.since > latest; });
+        old.assign(_memoryless.begin(), kept);
+        _memoryless.erase(_memoryless.begin(), kept);
+        more = !_memoryless.empty();
+    }
+    return adreno::trim(_gpu, age) || more;
 }
 
-// Lets go of what has been idle for long, and looks again as long as there is any.
-- (void)trimMemorylessAfter:(MemorylessPool<AdrenoMemory *>::Duration)delay {
-    __weak AdrenoDevice *weakSelf = self;
-    const int64_t wait = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count());
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        AdrenoDevice *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        if (const auto next = strongSelf->_memoryless.trim()) [strongSelf trimMemorylessAfter:*next];
+- (void)trimLater {
+    if (_trimming.exchange(true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(keptIdle).count()),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        self->_trimming = false;                       // first: what comes from here on has a timer of its own
+        if ([self trim:keptIdle]) [self trimLater];
     });
 }
 

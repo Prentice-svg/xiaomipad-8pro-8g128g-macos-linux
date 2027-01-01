@@ -555,7 +555,7 @@ done
 c++ -std=c++23 $flags -c "drivers/soc/gpu/tests/HostSched.cpp" -o "$OUT/obj/HostSched.o"
 c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/sparse-memory.cpp "$OUT/obj/"*.o -pthread -o "$OUT/sparse"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/sparse"
-c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/gpu-device.cpp "$g"/adreno830/{A830Recovery,A830PowerState}.cpp "$OUT/obj/"*.o -pthread -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/gpu-device.cpp "$OUT/obj/"*.o -pthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
@@ -808,7 +808,7 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" "$OUT/buck.o" -o "$OU
 "$OUT/policy"
 c++ -std=c++20 "${flags[@]}" -I"$power/PianoCharging/include" "$power/tests/piano_buck.cpp" "$OUT/buck.o" -o "$OUT/model"
 "$OUT/model"
-c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" -o "$OUT/control"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" "$OUT/buck.o" -o "$OUT/control"
 "$OUT/control"
 mkdir -p "$OUT/IOKit"
 touch "$OUT/IOKit/IOLib.h" "$OUT/Sm8750TlmmPins.h"
@@ -816,6 +816,13 @@ cpdir="$power/PianoCharging/PianoPower"
 for unit in ChargePumpSession PianoMca ChargeMipps; do
     cc -std=c11 "${flags[@]}" -I"$cpdir" -I"$cpdir/../include" -c "$cpdir/$unit.c" -o "$OUT/$unit.o"
 done
+# Compile the driver's assertion code against the worker's fake root domain.
+{
+    sed -n '/^static void keepAwake(bool want) {$/,/^}$/p' "$power/PianoPower.cpp"
+    echo 'static void workerExit() {'
+    sed -n '/if (runtime.lifecycle.exitRequested()) {/,/finishWorkerExit()/ { /keepAwake(/p; }' "$power/PianoPower.cpp"
+    echo '}'
+} > "$OUT/KeepAwake.inc"
 c++ -std=c++20 "${flags[@]}" "$power/tests/mca_pump.cpp" \
     "$OUT/buck.o" "$OUT/ChargePumpSession.o" "$OUT/PianoMca.o" "$OUT/ChargeMipps.o" -o "$OUT/pump"
 "$OUT/pump"

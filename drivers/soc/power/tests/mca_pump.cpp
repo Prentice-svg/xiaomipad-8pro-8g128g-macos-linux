@@ -72,7 +72,7 @@ struct Session {
     unsigned reads = 0, service = 1;
     bool failedRead = false, pauseReads = false;
 
-    Session() {
+    explicit Session(bool initialTick = true) {
         memset(Bus::reg, 0, sizeof(Bus::reg));
         Bus::maps = Bus::closes = Bus::disables = Bus::failMap = 0;
         Bus::failOcp = false;
@@ -105,15 +105,60 @@ struct Session {
         pump.setBoardGeneration(1);
         pump.syncBuckFromControl(icl, fcc);
         drain();
-        tick();
+        if (initialTick) tick();
     }
     bool in(const char *state) const { return strcmp(pump.stateName(), state) == 0; }
+    enum Readback { Match, TrueZero, Missing, StuckIcl, Invalid, Excess, Stale, ChangedIcl, Pending,
+                    NoIclAck, NoFccAck, Service, Contract };
+    Readback readback = Missing;
+    unsigned iclReads = 0, currentReads = 0;
+    McaInput input{};
+    void readLimit(uint32_t prop) {
+        assert(!icl && fcc == 500 && in("cc"));
+        if (prop == kPropIcl) ++iclReads;
+        else {
+            assert(prop == 0x20004u); // OS4 never needs an FCC read.
+            ++currentReads;
+            assert(currentReads == iclReads);
+            if (readback == Pending) return; // No reply before the session deadline.
+        }
+        McaControl ctl{};
+        assert(ctl.startPumpOp(prop, 0, false));
+        uint8_t reply[280]{};
+        ctl.send(input, now, [&](const uint8_t *p, unsigned n) {
+            assert(n == 276 && pbat_le32(p+8) == 1 && pbat_le32(p+12) == prop);
+            memcpy(reply, p, 16);
+            pbat_put32(reply+20, pbat_le32(p+16));
+            return 0;
+        });
+        // Simulate ADSP telemetry independently of the acknowledged writes.
+        pbat_put32(reply+16, prop == 0x20004u && readback == Missing);
+        const uint32_t ua = readback == Invalid ? 0xffffffffu : readback == Excess ? 5000000u :
+                            readback == Match ? 122000u : 0u;
+        pbat_put32(reply+24, prop == kPropIcl ? (readback == StuckIcl ? 500 : 0) : ua);
+        assert(McaInput::accepts(reply, sizeof reply, true) || McaControl::answer(reply, sizeof reply));
+        assert(ctl.receive(reply, sizeof reply, now, true));
+        uint32_t got, value;
+        bool write, ok;
+        uint64_t at;
+        assert(ctl.takePumpOpDone(got, value, write, ok, at) && got == prop && !write);
+        pump.onMcaOpDone(got, value, write, ok, at);
+    }
     void drain() {
         for (int i = 0; i < 12; ++i) {
             uint32_t prop, value;
             bool write;
             uint8_t blob[16]{}, size = 0;
             if (!pump.nextMcaOp(now, prop, value, write, blob, size)) return;
+            if (!write && (prop == kPropIcl || prop == kPropFcc || prop == 0x20004u)) {
+                readLimit(prop);
+                continue;
+            }
+            if (write && in("cc") && ((prop == kPropIcl && !value && readback == NoIclAck) ||
+                          (prop == kPropFcc && value == 500 && readback == NoFccAck))) {
+                pump.onMcaOpDone(prop, value, true, false, now);
+                continue;
+            }
             if (write && prop == kPropIcl) { rises += value > icl; icl = value; }
             if (write && prop == kPropFcc) { rises += value > fcc; fcc = value; }
             if (write && prop == kPropPps) {
@@ -134,13 +179,13 @@ struct Session {
         }
         assert(false);
     }
-    void tick(unsigned ms = 250) {
+    uint32_t rows[7][3] = {{5000, 11000, 5000}};
+    void tick(unsigned ms = 250, bool refresh = true) {
         now += ms;
-        if (!source.notify_pending) {
+        if (refresh && !source.notify_pending) {
             ++source.seq;
             source.updated_ms = now;
         }
-        const uint32_t rows[7][3] = {{5000, 11000, 5000}};
         pump.observeLink(now, service, source, &sample);
         pump.measure(now, service, source, sample.ua ? &sample : nullptr, now);
         pump.step(now, service, source, &sample, packs, rows, now, 100, false, true, false, true, true,
@@ -697,7 +742,8 @@ static void statusAdvanceAndRetry() {
         if (msg && msgLen) memcpy(out + 28, msg, msgLen);
     };
     auto drive = [&](McaPump &pump, McaSource &src, Sm8750ChargeContract &c, uint64_t &now,
-                     uint32_t rdo, bool allowPermitCheck, uint32_t pv, uint32_t svc, const McaPumpStamp &stamp) {
+                     uint32_t rdo, bool allowPermitCheck, uint32_t pv, uint32_t svc, const McaPumpStamp &stamp,
+                     McaInput *mismatch = nullptr) {
         uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{}, rep[64]{}, msg[9]{};
         const uint32_t flags = (3u << 16) | (1u << 19);
         pbat_put32(msg, flags); pbat_put32(msg + 4, rdo);
@@ -732,7 +778,16 @@ static void statusAdvanceAndRetry() {
                 uint32_t cci = c.stage == Sm8750ContractAck ? (1u << 29) :
                     (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? ((1u << 31) | (9u << 8)) : (1u << 31);
                 makeFrame(rep, cci, (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? msg : nullptr, 9);
-                src.check(c, now, 0); sm8750_contract_receive(&c, now, rep, 64); pump.observeSource(c);
+                if (c.stage == Sm8750ContractCapability) {
+                    uint8_t caps[16]{};
+                    caps[4] = 1;
+                    makeFrame(rep, (1u << 31) | (16u << 8), caps, sizeof caps);
+                }
+                if (mismatch && c.stage == Sm8750ContractVerify) pbat_put32(rep + 32, rdo ^ 1);
+                src.check(c, now, 0);
+                const int change = sm8750_contract_receive(&c, now, rep, 64);
+                pump.observeSource(c);
+                if (mismatch && (change < 0 || c.notify_pending)) mismatch->cancel(c);
             }
             if (allowPermitCheck) assert(!pump.permitUntil(now, svc, c, src, stamp, kPropPps, pv));
             ++now;
@@ -798,6 +853,84 @@ static void statusAdvanceAndRetry() {
         s.pump.observeLink(s.now, s.service, s.source, &s.sample);
         s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
         assert(s.in("set-start") && !strcmp(s.pump.exitName(), "none"));
+    }
+    // PianoPower::pump keeps contractRefresh outside the wire state.
+    // Replay both OS4 deadlines with no exclusive control or other wakeup.
+    // A CHANGED clears wanted, but the next periodic poll still issues a
+    // Probe. The unrelated MCA retry clock starts only after stop completes.
+    for (unsigned period : {500u, 2000u}) {
+        Session s;
+        McaInput input;
+        uint32_t pv = 0;
+        auto &c = s.source;
+        setup(s, input.source, pv);
+        const auto gen = c.generation, seq = c.seq;
+        const auto start = s.now, due = start + period;
+        sm8750_contract_refresh(&c);
+        drive(s.pump, input.source, c, s.now, 0x6303843cu, true, pv, s.service, stamp, &input);
+        assert(c.last_error == SM8750_CONTRACT_CHANGED && !c.status_valid && !c.quarantined);
+        assert(c.generation == gen + 2 && c.seq == seq && c.stage == Sm8750ContractIdle);
+        assert(!c.wanted && !c.in_flight && !c.wire && s.now < due);
+        const auto failed = s.now;
+        auto step = [&] {
+            uint64_t at = 0;
+            const auto raw = input.source.unmapped(c, s.now, &at);
+            s.pump.step(s.now, s.service, c, &s.sample, s.packs, raw, at, 100, false, true, false,
+                        true, true, stamp, [] { return false; });
+        };
+        step();
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "safety"));
+        auto progress = [&] {
+            uint32_t prop = 0, value = 0;
+            bool write = false;
+            uint8_t blob[16]{}, length = 0;
+            if (s.pump.nextMcaOp(s.now, prop, value, write, blob, length)) {
+                const bool ok = !write || s.pump.permitUntil(s.now, s.service, c, input.source, stamp, prop, value);
+                assert(!write || prop != kPropPps || !ok);
+                s.pump.onMcaOpDone(prop, value, write, ok, s.now);
+            }
+            s.now += 50;
+            step();
+        };
+        while (!s.in("idle") && s.now + 50 < due) progress();
+        uint64_t stopped = s.in("idle") ? s.now : 0;
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        assert(!sm8750_contract_next(&c, due - 1, req));
+        s.now = due;
+        sm8750_contract_refresh(&c);
+        assert(sm8750_contract_next(&c, s.now, req) && c.stage == Sm8750ContractProbe);
+        assert(!sm8750_contract_next(&c, s.now, req));
+        uint8_t rep[64]{};
+        makeFrame(rep, 0, nullptr, 0);
+        assert(sm8750_contract_receive(&c, ++s.now, rep, sizeof rep) > 0);
+        s.pump.observeSource(c);
+        drive(s.pump, input.source, c, s.now, 0x6303843cu, true, pv, s.service, stamp);
+        assert(c.status_valid && c.seq > seq && !c.wanted && c.stage == Sm8750ContractIdle);
+        assert(!s.pump.permitUntil(s.now, s.service, c, input.source, stamp, kPropPps, pv));
+        const auto recovered = s.now;
+        for (unsigned i = 0; i < 80 && !s.in("idle"); ++i) progress();
+        assert(s.in("idle"));
+        if (!stopped) stopped = s.now;
+        printf("OS4 service=%u generation=%u seq=%u CHANGED=+%u safety idle=+%u probe=+%u valid=+%u ms\n",
+               s.service, c.generation, c.seq, unsigned(failed - start), unsigned(stopped - start),
+               period, unsigned(recovered - start));
+    }
+    {
+        Session s;
+        McaSource src;
+        uint32_t pv = 0;
+        setup(s, src, pv);
+        auto &c = s.source;
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        sm8750_contract_refresh(&c);
+        assert(sm8750_contract_next(&c, s.now, req));
+        assert(!sm8750_contract_next(&c, s.now + 1500, req) && c.quarantined);
+        s.pump.observeSource(c);
+        sm8750_contract_refresh(&c);
+        assert(!sm8750_contract_next(&c, s.now + 5000, req));
+        assert(!s.pump.permitUntil(s.now + 5000, s.service, c, src, stamp, kPropPps, pv));
+        sm8750_contract_link(&c, true);
+        assert(sm8750_contract_next(&c, s.now + 31500, req) && c.stage == Sm8750ContractProbe);
     }
     {   // ex=contract diagnostic trace logs ce/sv/unm/stg/w/n/unc/g/q once on entering stopping.
         Session s; McaSource src; uint32_t pv = 0;
@@ -1057,6 +1190,179 @@ static void ucsiTraceAndMippsGoneReasons() {
     assert(m3.error == PIANO_MIPPS_E_GONE && m3.gone_reason == PIANO_MIPPS_GONE_VBUS_LOW);
     assert(m3.gone_vbus_uv == 3200000u && m3.last_cmd == 1u);
     assert(strcmp(piano_mipps_gone_name(m3.gone_reason), "vbus-low") == 0);
+}
+
+struct InitialPd : Session {
+    PianoMippsKeys keys{};
+    InitialPd() : Session(false) {
+        keys.count = 1;
+        pump.setMippsKeys(keys);
+        rows[0][0] = rows[0][1] = rows[0][2] = 0;
+        sample = {5000000, 491000, 500, 500, PIANO_CHG_T_PD, 0, 1, 0, 2, 1, 0, 0, 37, 0, 5200};
+        source.initialized = 1;
+        source.enabled = 0xd8050000;
+        source.stage_flags = 11u << 16;
+        source.stage_connected = source.stage_sink = source.stage_pd = 1;
+        source.stage_rdo = 0x1304b12cu;
+        source.stage_pdos = 2;
+        source.stage_pdo[0] = (100u << 10) | 300u;
+        source.stage_pdo[1] = (180u << 10) | 300u;
+        sm8750_contract_publish(&source, now);
+        assert(source.valid && source.object == 1 && source.mv == 5000);
+        pauseReads = true;
+    }
+    unsigned field(const char *name) {
+        unsigned result = ~0u;
+        pump.report([&](const char *k, unsigned v) { if (!strcmp(k, name)) result = v; },
+                    [](const char *, const char *) {});
+        return result;
+    }
+    enum Reply { Success, Refuse, Timeout, Gone };
+    void probe(Reply mode) {
+        tick();
+        assert(pump.mippsBusy() && !pump.ownsVolt() && !field("MiPpsVerified"));
+        unsigned cmd = 0, starts = 0, stops = 0;
+        uint8_t msg[20]{};
+        for (int i = 0; i < 500 && pump.mippsBusy(); ++i) {
+            now += 20;
+            uint32_t prop, val;
+            bool write;
+            uint8_t blob[16]{}, size = 0;
+            if (!pump.nextMcaOp(now, prop, val, write, blob, size)) continue;
+            if (write && prop == PIANO_MIPPS_PROP_VERIFY_PROCESS) {
+                if (val) ++starts;
+                else ++stops;
+            }
+            if (write && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8)
+                cmd = prop - PIANO_MIPPS_PROP_VDM_BASE + 1;
+            if (write && prop == PIANO_MIPPS_PROP_AUTH && size == 16)
+                for (unsigned j = 0; j < 16; ++j) msg[j] = blob[j ^ 3];
+            uint8_t reply[16]{};
+            if (!write) {
+                if (prop == PIANO_MIPPS_PROP_VERSION) val = 1;
+                if (prop == PIANO_MIPPS_PROP_VBUS) val = mode == Gone ? 0 : 5000000;
+                if (prop == PIANO_MIPPS_PROP_UVDM_STATE) val = mode == Timeout ? 0 : cmd;
+                if (prop == PIANO_MIPPS_PROP_ADAPTER_ID) val = 0x1234;
+                if (prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t digest[32];
+                    msg[18] = 0x12;
+                    msg[19] = 0x34;
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    for (unsigned j = 0; j < 16; ++j) reply[j] = digest[j ^ 3];
+                }
+            }
+            const bool ok = mode != Refuse || write || prop != PIANO_MIPPS_PROP_VERSION;
+            pump.onMcaOpDone(prop, val, write, ok, now, reply, !write && prop == PIANO_MIPPS_PROP_AUTH ? 16 : 4, false);
+        }
+        assert(!pump.mippsBusy() && starts == 1 && stops == 1);
+        if (mode == Timeout) assert(strstr(pump.traceText(), "err=command not answered"));
+        if (mode == Refuse) assert(strstr(pump.traceText(), "err=firmware transport failed"));
+        assert(field("MiPpsVerified") == (mode == Success));
+        assert(pump.takePdoRefresh() == (mode == Success) && !pump.takePdoRefresh());
+        assert(!requests && !Bus::on());
+    }
+    void reconnect(unsigned delay) {
+        source.connected = source.sink = 0;
+        tick();
+        drain();
+        assert(!field("MiPpsVerified") && !pump.mippsBusy());
+        now += delay;
+        sm8750_contract_publish(&source, now);
+    }
+};
+
+static void initialFixedMiPps() {
+    auto ucsi9V = [](unsigned ma, bool probe) {
+        InitialPd s;
+        s.source.features = 16;
+        s.source.stage_pdo[1] = (180u << 10) | (ma / 10u);
+        sm8750_contract_publish(&s.source, s.now);
+        assert(s.source.valid && s.source.object == 1 && s.source.pdo_origin == SM8750_CONTRACT_PDO_UCSI);
+        s.tick();
+        assert(s.pump.mippsBusy() == probe && !s.field("MiPpsVerified") && !s.requests);
+    };
+    ucsi9V(10, false);
+    ucsi9V(90, false);
+    ucsi9V(100, true);
+    ucsi9V(5000, true);
+    ucsi9V(5010, false);
+    ucsi9V(10230, false);
+
+    auto excluded = [](auto change) {
+        InitialPd s;
+        change(s.source);
+        s.tick();
+        assert(!s.pump.mippsBusy() && !s.field("MiPpsVerified") && !s.requests);
+    };
+    excluded([](auto &c) { c.pdos = 1; }); // stale 9 V slot beyond count
+    excluded([](auto &c) { c.pdos = 8; });
+    excluded([](auto &c) { c.source_pdo[1] = c.source_pdo[0]; });
+    excluded([](auto &c) { c.source_pdo[1] = 180u << 10; });
+    excluded([](auto &c) { c.source_pdo[1] |= 1u << 30; });
+    excluded([](auto &c) { c.source_pdo[0] = 100u << 10; });
+    excluded([](auto &c) { c.source_pdo[0] = c.source_pdo[1]; c.mv = 9000; });
+    excluded([](auto &c) { c.object = 2; });
+    excluded([](auto &c) { c.generation = 0; });
+    excluded([](auto &c) { ++c.generation; c.valid = 0; c.unmapped = 1; });
+    excluded([](auto &c) { c.pdo_origin = SM8750_CONTRACT_PDO_NONE; });
+    excluded([](auto &c) { c.stage = Sm8750ContractVerify; });
+    excluded([](auto &c) { c.notify_pending = 1; });
+    excluded([](auto &c) { c.connector_event = 1; });
+    excluded([](auto &c) { c.pd = 0; });
+    {
+        InitialPd s;
+        s.pump.init(false);
+        s.pump.setMippsKeys(s.keys);
+        s.tick();
+        assert(!s.pump.mippsBusy() && !strstr(s.pump.traceText(), "mipps-start"));
+    }
+    {
+        InitialPd s;
+        s.source.features = 16;
+        sm8750_contract_publish(&s.source, s.now);
+        s.now += SM8750_CONTRACT_FRESH_MS + 1;
+        s.tick(0, false);
+        assert(!s.pump.mippsBusy());
+        s.probe(InitialPd::Success);
+        s.source.features = 0;
+        s.source.stage_pdos = 3;
+        s.source.stage_pdo[2] = (12u << 28) | (110u << 17) | (36u << 8) | 82u;
+        sm8750_contract_publish(&s.source, s.now);
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.pauseReads = false;
+        s.reach("cc");
+        assert(s.requests && Bus::on() && s.field("MiPpsVerified"));
+    }
+    for (auto mode : {InitialPd::Refuse, InitialPd::Timeout}) {
+        InitialPd s;
+        s.probe(mode);
+        McaPolicy policy{};
+        UsbcPanState pan{};
+        pan.subscribed = 1;
+        McaDecision decision{};
+        for (unsigned i = 0; i < 12; ++i) {
+            s.tick(1000);
+            assert(!s.pump.mippsBusy() && !s.pump.mayStart() && !s.pump.ownsVolt());
+            decision = policy.evaluate(s.source, pan, s.sample, s.packs, s.now, 500, 0, false,
+                                       nullptr, false, false, false, HvKind::None, false);
+        }
+        assert(decision.safe && decision.askHvKind == HvKind::FixedPd && decision.fixed9Object == 2);
+        s.reconnect(500);
+        s.probe(mode);
+    }
+    {
+        InitialPd s;
+        s.probe(InitialPd::Gone);
+        s.reconnect(500);
+        s.probe(InitialPd::Gone);
+        s.reconnect(500);
+        s.tick();
+        assert(s.field("StartDetachSuppressed") == 1 && !s.pump.mippsBusy() && !s.pump.mayStart());
+        s.reconnect(6000);
+        s.probe(InitialPd::Success);
+        s.reconnect(500);
+        s.probe(InitialPd::Refuse);
+    }
 }
 
 static void mippsGoneBackoffAndBootArg() {
@@ -1509,7 +1815,8 @@ static void mippsSettleAndTrace() {
         assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
         assert(strstr(s.pump.traceText(), "l=") != nullptr && strstr(s.pump.traceText(), "bm=") != nullptr);
         s.tick(PIANO_CP_GUARD_MS);
-        s.tick();
+        if (!s.in("idle")) s.tick();
+        const auto stopped = s.now;
         assert(s.in("idle"));
         // Restore live APDO offer while still inside the 5 s non-fault retry window.
         s.source.rdo = 0x6303843cu;
@@ -1521,6 +1828,11 @@ static void mippsSettleAndTrace() {
         d.ppsWord = encodePpsWord(9000u, 3000u);
         s.pump.deferBuckPps(d, 500u);
         assert(!d.askHv() && d.ppsWord == 0);
+        while (s.now + 250 < stopped + 5000) s.tick();
+        s.tick(unsigned(stopped + 4999 - s.now));
+        assert(s.in("idle") && s.pump.retryHold());
+        s.tick(1);
+        assert(!s.pump.retryHold() && !s.in("idle"));
     }
     {
         // On hw-fault-latched, retryHold() is false and deferBuckPps() releases McaPolicy 9 V immediately.
@@ -1546,6 +1858,61 @@ static void hotUnplugSingleFlag() {
     auto clearStat = []() {
         memset(&Bus::reg[PIANO_CP_REG_STAT_FIRST], 0, 10);
     };
+
+    // Online BUSOCP + VBUS_ERRORHI and each individual flag. Preserve the
+    // preceding switching poll, never the stopped converter's 5 mA ADC.
+    for (unsigned flags : {3u, 1u, 2u}) {
+        Session s;
+        s.reach("cc");
+        s.tick();
+        s.tick();
+        char before[320]{};
+        auto check = [&]() {
+            bool seen = false, stat = false, flag = false;
+            s.pump.report([](const char *, unsigned) {}, [&](const char *key, const char *value) {
+                if (!strcmp(key, "LastHealthySwitching")) {
+                    seen = true;
+                    if (!*before) snprintf(before, sizeof(before), "%s", value);
+                    else assert(!strcmp(before, value));
+                }
+                if (!strcmp(key, "FaultStat")) stat = !strcmp(value, "00003e2000");
+                if (!strcmp(key, "FaultFlag"))
+                    flag = !strcmp(value, flags == 3 ? "0080000010" : flags == 1 ? "0080000000" : "0000000010");
+            });
+            assert(seen && (Bus::on() || (stat && flag)));
+        };
+        check();
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "ms=%llu ibatTargetMa=", (unsigned long long)s.now);
+        assert(!strncmp(before, prefix, strlen(prefix)));
+        assert(strstr(before, "ibatTargetMa=9600 ibusTargetMa=4800 reqMv=8200 reqMa=4000 ocpMa=6750"));
+        assert(strstr(before, "buckIclMa=0 buckFccMa=500 buckIbusMa=-1 vbusMv=8197") && strstr(before, "ibusMa=1000 voutMv=3900 vbatMv=3900"));
+        assert(strstr(before, "gaugeMv=3900/3900 gaugeMa=600/600"));
+        uint8_t fault[10] = {0, 0, 0x3e, 0x20};
+        if (flags & 1) fault[6] = 0x80;
+        if (flags & 2) fault[9] = 0x10;
+        writeStat(fault);
+        Bus::adc(PIANO_CP_ADC_IBUS, 2);
+        Bus::adc(PIANO_CP_ADC_VBUS, 2609);
+        Bus::adc(PIANO_CP_ADC_VOUT, 3368);
+        Bus::adc(PIANO_CP_ADC_VBAT, 3362);
+        s.packs.pack[0].voltageMv = 4242;
+        s.packs.pack[0].currentMa = 5125;
+        s.packs.pack[1].currentMa = 5169;
+        s.tick();
+        assert(s.latch && !Bus::on() && !s.pump.retryHold());
+        check();
+        clearStat();
+        s.tick(PIANO_CP_GUARD_MS);
+        assert(s.returns == 1 && s.latch && strstr(s.pump.traceText(), "handback-5v-ok"));
+        check();
+        s.source.connected = s.source.sink = 0;
+        s.sample.uv = s.sample.ua = 0;
+        s.tick();
+        s.tick(3000);
+        assert(!s.latch);
+        check();
+    }
 
     // 1. Cuktech 47 W hot unplug (st=0000222000, fl=0000000008, VBUS=165 mV):
     //    VBUS_ERRORLO alone must be ignored as hw-detach-ignored so replug starts a 2nd session.
@@ -2168,8 +2535,84 @@ static void testCtrl2Glitches() {
     }
 }
 
+static void stagedCv(Session::Readback mode) {
+    InitialPd s;
+    s.probe(InitialPd::Success);
+    s.source.stage_pdos = 3;
+    s.source.stage_pdo[2] = (12u << 28) | (110u << 17) | (50u << 8) | 120u;
+    sm8750_contract_publish(&s.source, s.now);
+    s.sample.type = PIANO_CHG_T_PPS;
+    s.pauseReads = false;
+    auto pack = [&](unsigned mv) {
+        for (auto &p : s.packs.pack) p.voltageMv = mv;
+        Bus::adc(PIANO_CP_ADC_VBAT, mv * 4 / 5);
+        Bus::adc(PIANO_CP_ADC_VOUT, mv * 4 / 5);
+    };
+    pack(4250);
+    s.reach("cc");
+    Bus::adc(PIANO_CP_ADC_IBUS, 1280);
+    s.sample.ua = 122000;
+    for (int i = 0; i < 10; ++i) s.tick();
+    pack(4350);
+    for (int i = 0; i < 8; ++i) s.tick();
+    assert(s.in("cc") && s.icl == 2000 && s.fcc == 3000 && !s.iclReads);
+    pack(4433);
+    s.readback = mode;
+    const uint64_t deadline = s.now + 250 + PIANO_CPS_PPS_REFRESH_MS;
+    for (unsigned next : {1500u, 500u, 0u}) {
+        const unsigned mv = s.field("ReqMv"), before = s.icl;
+        s.tick();
+        assert(s.in("cc") && s.icl == before && s.field("ReqMv") == mv - 20);
+        s.tick();
+        assert(s.in("cc") && s.icl == (!next && mode == Session::NoIclAck ? 500 : next) && s.field("ReqMv") == mv - 20);
+    }
+    if (mode == Session::NoIclAck || mode == Session::NoFccAck) assert(!s.iclReads);
+    else assert(s.fcc == 500 && s.iclReads == 1);
+    s.sample.ua = 0; // No later full review to substitute for the independent current read.
+    s.sample.icl = 0;
+    if (mode == Session::Match || mode == Session::TrueZero) {
+        s.tick();
+        assert(s.currentReads == 1 && s.in("cv") && Bus::on() && s.now < deadline);
+        return;
+    }
+    if (mode == Session::Service || mode == Session::Contract) {
+        if (mode == Session::Service) s.pump.setBoardGeneration(s.service + 1);
+        else ++s.source.generation;
+        s.tick();
+        assert(!s.in("cv") && s.iclReads == 1);
+        return;
+    }
+    if (mode == Session::Missing || mode == Session::Invalid || mode == Session::Excess)
+        assert(s.currentReads == 1);
+    if (mode == Session::StuckIcl) assert(!s.currentReads);
+    if (mode == Session::Stale) {
+        s.readback = Session::Missing;
+        s.tick(1000);
+    }
+    if (mode == Session::ChangedIcl) {
+        s.sample.ua = 122000;
+        s.sample.icl = 500;
+        s.readback = Session::Missing;
+    }
+    while (s.now < deadline) {
+        assert(s.in("cc") && Bus::on());
+        s.tick();
+    }
+    assert(s.now == deadline && s.in("stopping") && !strcmp(s.pump.exitName(), "safety"));
+    if (mode == Session::Pending) s.pump.onMcaOpDone(0x20004u, 0, false, true, s.now);
+    s.tick(PIANO_CP_GUARD_MS);
+    assert(!Bus::on() && s.returns == 1);
+}
+
 int main() {
+    for (auto mode : {Session::Match, Session::Missing, Session::StuckIcl, Session::TrueZero,
+                      Session::Invalid, Session::Excess, Session::NoIclAck, Session::NoFccAck, Session::Service, Session::Contract,
+                      Session::Stale, Session::ChangedIcl, Session::Pending})
+        stagedCv(mode);
     testCtrl2Glitches();
+    worker::assertionLifetime();
+    worker::offlineBoardWriteTimeout();
+    worker::shutdownSession();
     worker::bypassFailures();
     worker::sleepCachedLimits();
     worker::sleepFloorReplies();
@@ -2185,6 +2628,7 @@ int main() {
     worker::wakeBeforeTimeout();
     worker::sleepRaiseTimeout();
     worker::sleepSourceChanges();
+    worker::contractWakeTimeline();
     bridgeOffer();
     statusAdvanceAndRetry();
     missedSleep();
@@ -2192,6 +2636,7 @@ int main() {
     beforeStart();
     xiaomi45wAndDetachBackoff();
     ucsiTraceAndMippsGoneReasons();
+    initialFixedMiPps();
     mippsGoneBackoffAndBootArg();
     mippsSettleAndTrace();
     mippsZeroReportedId(true);

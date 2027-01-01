@@ -3,7 +3,7 @@
 #import "Buffer.h"
 #import "Heap.h"
 #import "Sparse.h"
-#include "../../../drivers/common/include/SurfacePixels.h"
+#include "../SurfacePixels.h"
 
 #include <algorithm>
 #include <os/lock.h>
@@ -98,6 +98,9 @@ adreno::CodedRows::Layout layoutOf(const format::Coded &coded) {
 
 // What a compressed '&BGA' surface holds, see SurfacePixels.h. There is no such format with sRGB's curve.
 constexpr VkFormat tenBitFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+bool isTenBit(MTLPixelFormat pixelFormat, IOSurfaceRef surface) {
+    return pixelFormat == MTLPixelFormatBGRA8Unorm && IOSurfaceGetPixelFormat(surface) == '&BGA';
+}
 
 // Compressed, the pixels lie in the GPU's order of channels and not the surface's, so only the surface's own format shows them right.
 bool isOwnFormat(VkFormat format, IOSurfaceRef surface) {
@@ -216,18 +219,20 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
         .drmFormatModifierPlaneCount = 1,
         .pPlaneLayouts = layout,
     };
+    // An image for views of any format keeps its channels in another order than the display reads.
+    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed;
+    std::vector<VkFormat> views = anyView ? format::views(_format) : std::vector{_format};
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    VkFormat twins[] = {_format, twin == _shape.pixelFormat || _tenBit ? _format : format::info(twin).format};
+    if (!anyView && twin != _shape.pixelFormat && !_tenBit) views.push_back(format::info(twin).format);
     // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
-    if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) twins[1] = VK_FORMAT_R64_UINT;
+    if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) views.push_back(VK_FORMAT_R64_UINT);
+    const bool isMutable = anyView || views.size() > 1;
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
-        .viewFormatCount = 2,
-        .pViewFormats = twins,
+        .viewFormatCount = uint32_t(views.size()),
+        .pViewFormats = views.data(),
     };
-    // An image for views of any format keeps its channels in another order than the display reads.
-    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed, twinView = twins[0] != twins[1];
     const bool is3D = _shape.type == MTLTextureType3D;
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
@@ -238,8 +243,8 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = !anyView && twinView ? static_cast<const void *>(&list) : list.pNext,
-        .flags = (anyView || twinView ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
+        .pNext = isMutable ? static_cast<const void *>(&list) : list.pNext,
+        .flags = (isMutable ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
                  (_shape.isCube() ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
                  (_shape.tileBytes ? VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT : 0u) |
                  (is3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u),
@@ -400,8 +405,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descrip
     TextureShape shape = shapeOf(descriptor);
     const format::Coded *coded = format::coded(shape.pixelFormat);
     const format::Info &info = format::info(shape.pixelFormat);
-    const bool compressed = pixels.flagsBytesPerRow;
-    const bool tenBit = shape.pixelFormat == MTLPixelFormatBGRA8Unorm && surfaceUsesTenBitBgra(IOSurfaceGetPixelFormat(ref), pixels);
+    const bool compressed = pixels.flagsBytesPerRow, tenBit = compressed && isTenBit(shape.pixelFormat, ref);
     const VkFormat format = coded ? coded->format : tenBit ? tenBitFormat : info.format;
     const bool drawn = coded && format != info.format && (shape.usage & written);     // as colours, see showColorsOf:second:
     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Read by Turnip's meson.build, next to which tools/build-support/metal_backend.py puts this directory.
+# Read by Turnip's meson.build, next to which tools/metal_backend.py puts this directory.
 
 tu_link_with += static_library(
   'adreno',

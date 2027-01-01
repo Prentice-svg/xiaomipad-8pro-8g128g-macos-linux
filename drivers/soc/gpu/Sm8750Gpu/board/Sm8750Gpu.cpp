@@ -590,7 +590,7 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
   // 4 s quiet window avoids slumber/wake churn between interactive taps while still slumbering before idle_power's 5 s settle (A830Idle.h).
-  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 4000);
+  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 1000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
   gpuLine("idle: slumber after %u ms", config->idleMs);
 }

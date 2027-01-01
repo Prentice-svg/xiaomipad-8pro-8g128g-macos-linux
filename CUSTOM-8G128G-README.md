@@ -6,6 +6,25 @@
 
 ---
 
+## `v2.4.6-custom` 增量更新（TurnipMetal `1.2.0` + 一加 `v1.2.0` 省电 + 上游 `v2.4.6` 修复）
+
+- **P0 休眠 / 充电 / 相机 / 温控 / 内核**：
+  - `DpuSlices.cpp`：移除 `gColdVotes.bound_ms = 100` 100 ms 锁超时（同步一加 `d6c852e`），并发布 `sm8750-dpu-power-down`，修复开机时相机/视频持锁导致整晚睡眠被取消的问题。
+  - `tools/build-support/desktop.py`：移除默认 `accessibility_keyboard=True`，根治冷启动弹出黑色辅助功能键盘。
+  - `PianoPower` / `McaPump` / `ChargeCell`：同步 `counhopig v2.4.5` `#253`（5V/3A 初始 RDO 允许小米 67W MiPPS 探测）、`#256`（PPS `cc->cv` 前分阶段卸载并联 Buck）、`#979` 关机退出快充，并合入一加 `6bf26fb`（弱电源不误判停充），同时完整保留 `W-414` 插线取消睡眠。
+  - `Sm8750Camera`：同步 `counhopig v2.4.6` `#264/#267`（停流复查 `ldoi1`、复用 MCLK PLL0 待机、限制 RAW 回退）。
+  - `Sm8750Thermal`：同步 `counhopig v2.4.6`（50 ms 输入提频窗口、90 s 开机限频、`cpuSoftFastMilliC`）。
+  - `kernel/patches`：补齐 `arm64-serial-first-boot.patch`、`arm64-read-boot-guard-in-kernel.patch` 与 `vm-contiguous-pages-for-a-memory-entry.patch`。
+- **P1 图形升级与省电优化**：
+  - `TurnipMetal` 升级至 **`1.2.0`**（`13d1782c`，停顿免重映射、增量驻留集、`GpuMemoryShort` 回收），`sm8750-gpu-idle-ms` 默认调回 `1000 ms`。
+  - 移植一加 `82d31ab`（`sm8750-wifi-supplicant` 改用 `poll()` 休眠等端口事件），同步 `counhopig v2.4.6` 蓝牙 `rx_backpressure` 与 USB Apple HID 优先匹配，清理未被引用的死代码 `DpuTiming.h`。
+- **P2 打包、整包签名与 OTA 加固**：
+  - 新增 SIP 安全 `org.piano.securetoken-disable` LaunchDaemon（`UniXNU 68ce043`），修复系统设置修改账户密码。
+  - `desktop.py` 自动打入 `elden-keyboard`、`piano-unlock` 与 `wallpaper` 到 `/opt/piano/share/`；`utilities.py`/`diag`/`menubar` 启用整包签名（`counhopig f5edc98`）。
+  - `tools/piano-ota/update-from-github.sh` 校验 `PARTLABEL=esp_piano`、保留既有 `BOOT.PREV.BIN` 并同步写入 `BOOT.PREV.ID`。
+
+---
+
 ## 核心改进与实机验证清单（`v2.4.0-custom` / `BOOT-v233-pinlock`）
 
 ### 新增与升级特性（相比 `v2.0.9`）

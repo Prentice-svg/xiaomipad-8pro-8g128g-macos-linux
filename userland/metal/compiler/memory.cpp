@@ -149,6 +149,8 @@ nir_deref_instr *Translator::deref(const llvm::Value *p, llvm::Type *pointee, un
 nir_def *Translator::bytes(const llvm::Value *index, uint64_t stride) {
     auto *extended = dyn_cast<llvm::SExtInst>(index);
     nir_def *i = def(extended ? extended->getOperand(0) : index);
+    // Narrower integers have zeros above the sign bit, and IR3 rejects 1-bit booleans in nir_i2i32.
+    if (extended && (i->bit_size == 1 || !extended->getSrcTy()->isIntegerTy(i->bit_size))) i = def(index);
     if (i->bit_size == 64) return nir_imul_imm(&b, i, stride);
     i = nir_i2i32(&b, i);
     if (util_is_power_of_two_nonzero64(stride) && stride < 1ull << 31) {
@@ -438,18 +440,12 @@ Value Translator::ordered(llvm::AtomicOrdering order, nir_variable_mode memory, 
 
 nir_def *Translator::unlessHelper(unsigned bits, llvm::function_ref<nir_def *()> loop) { return choose(nir_inot(&b, isHelper(&b)), loop, nir_imm_zero(&b, 1, bits)); }
 
-nir_deref_instr *Translator::atomicCell(const llvm::Value *p, llvm::Type *t, unsigned align) {
-    // A constant buffer and some threadgroup storage also lower to a 64-bit global address.
-    const auto space = p->getType()->getPointerAddressSpace();
-    if (space == Constant) throw Refusal("An atomic operation on constant memory is not supported");
-    if (space == Resources) throw Refusal("An atomic operation on resource memory is not supported");
-    if (space == Private) throw Refusal("An atomic operation on memory that no other thread sees is not supported");
-    if (space != Device && space != Threadgroup) throw Refusal("An atomic operation in address space " + std::to_string(space) + " is not supported");
+nir_deref_instr *Translator::atomicCell(const llvm::Value *p, llvm::Type *t) {
     const auto memory = mode(p);
-    if (memory != nir_var_mem_global && memory != nir_var_mem_shared) throw Refusal("An atomic operation on private memory is not supported");
-    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(t->isIntegerTy(64) && space == Device && memory == nir_var_mem_global))
-        throw Refusal("The GPU has no atomic operation on " + std::to_string(t->getScalarSizeInBits()) + " bits of " + (space == Threadgroup ? "threadgroup" : "device") + " memory");
-    return deref(p, t, align);
+    if (memory != nir_var_mem_global && memory != nir_var_mem_shared) throw Refusal("An atomic operation on memory that no other thread sees is not supported");
+    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(t->isIntegerTy(64) && memory == nir_var_mem_global))
+        throw Refusal("The GPU has no atomic operation on " + std::to_string(t->getScalarSizeInBits()) + " bits of " + (memory == nir_var_mem_shared ? "threadgroup" : "device") + " memory");
+    return deref(p, t);
 }
 
 nir_def *Translator::change(const llvm::Value *p, llvm::Type *t, llvm::AtomicRMWInst::BinOp operation, nir_def *x, llvm::AtomicOrdering order, unsigned access) {

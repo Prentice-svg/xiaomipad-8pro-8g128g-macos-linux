@@ -62,6 +62,8 @@ static bool sleepSourceCurrentLocked() {
 }
 
 static bool receiveControlLocked(const uint8_t *p, unsigned n, uint64_t now) {
+    // A pending LowerHv ACK can clear ownership before the first post-stop pass.
+    if (runtime.shutdownPending && control.isHvOwned()) runtime.verifyVbus = true;
     const bool current = control.isSleepHandover() ? sleepSourceCurrentLocked() : floorEvent == runtime.events;
     const bool quiesced = sleepSourceCurrentLocked() && floorEvent + 1u == runtime.sleepEvent;
     return control.receive(p, n, now, current, quiesced);
@@ -127,7 +129,9 @@ static uint64_t pumpDeadline(uint64_t now, uint32_t prop, uint32_t val) {
 static int sendControl(const uint8_t *p, unsigned n) {
     const bool write = pbat_le32(p+8) == 2;
     const uint32_t prop = pbat_le32(p+12), val = pbat_le32(p+20);
-    const bool raise = write && !isFloorWrite(prop, val);
+    // A reviewed enable must expire with its grant even though emergency
+    // RestoreChg uses the same wire value on the independent floor ticket.
+    const bool raise = write && (control.releasingBypass() || !isFloorWrite(prop, val));
     IOLockLock(runtime.lock);
     bool valid = runtime.up && runtime.epoch == session.epoch;
     // Lower inherits the Inspect window. Only a new Inspect under the
@@ -172,6 +176,21 @@ static int sendControl(const uint8_t *p, unsigned n) {
     return sm8750_adsp_send(runtime.channel,p,n);
 }
 
+// An ACK for a 5 V request does not measure VBUS. Use the existing McaPolicy.h
+// sink review and its 4.5-5.5 V band, with the voltage read issued after release.
+static void shutdownVoltageLocked(uint64_t issued, uint32_t uv) {
+    if (!runtime.shutdownPending || !runtime.releasedAt || issued <= runtime.releasedAt ||
+        runtime.supervised || runtime.pumpBusy || runtime.count || uv < 4500000 || uv > 5500000) return;
+    runtime.shutdownPending = false;
+    IOLockWakeup(runtime.lock, &runtime.supervised, false);
+}
+
+static bool needsSupervisionLocked() {
+    return control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
+           (control.recovering() && !control.syncingFloor()) ||
+           control.isSleepHandover() || runtime.sleepHandover;
+}
+
 // True reserves the battery owner for a write, its own readback or a
 // recovery check. No other MCA transaction can consume its reply.
 static bool serviceControl(uint64_t now, bool ready) {
@@ -194,6 +213,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         uint8_t pData[16] = {}; uint8_t pLen = 0;
         bool unknown = false;
         if (control.takePumpOpDone(pProp, pVal, pWr, pOk, pAt, pData, &pLen, &unknown)) {
+            // Consuming a write clears pumpUnresolved(), even on an offline timeout.
+            controlChanged |= pWr;
             const bool wasOwning = mcaPump.ownsVolt();
             const bool wasBoardDone = mcaPump.boardConfigured();
             if (pOk && pWr) {
@@ -271,6 +292,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     const bool lostSink = !c.linked || !c.connected || !c.sink || (hasLastMcaReadings && lastMcaReadings.otg);
     const bool stale = !online || !healthy || !running || !cool || reviewedDrops != runtime.dropped || lostSink;
     const bool pumpBusy = mcaPump.active() || mcaPump.switching() || control.isPumpOp();
+    if (runtime.shutdownPending && (control.isHvOwned() || mcaPump.ownsVolt() || runtime.pumpBusy))
+        runtime.verifyVbus = true;
     const bool holdForPump = pumpBusy || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured() ||
                              mcaPump.retryHold();
     const bool floorAllowed = !stale && !runtime.sleepHandover && !runtime.pumpBusy &&
@@ -290,7 +313,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     // A fresh grant cannot authorize a previous decision's deferred write. If a send
     // was already possible, keep its accounting but bar retry after an 'again' callback.
     const bool invalidVote = !sleepMode && !control.isPumpOp() && control.writing() &&
-        !isFloorWrite(control.targetProp(), control.target()) && (!permit || !decision.buckOffered);
+        (control.releasingBypass() || !isFloorWrite(control.targetProp(), control.target())) &&
+        (!permit || !decision.buckOffered);
     if (invalidVote && possible) runtime.ticket.until = 0;
     const bool unsafe = decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
     // An incomplete refresh can replace the verdict but keep the last complete sample.
@@ -386,6 +410,7 @@ static bool serviceControl(uint64_t now, bool ready) {
     }
     if (stale && decision.safe)
         reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : lostSink ? "detach" : "health"});
+    const bool wasAwake = awake != 0;
     if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) && online && !control.busy()) {
         mcaPump.setBoardGeneration(session.pd);
         uint32_t opProp = 0, opVal = 0; bool opWrite = false;
@@ -451,7 +476,9 @@ static bool serviceControl(uint64_t now, bool ready) {
         control.send(busInput,now,sendControl);
         controlChanged = true;
     }
-    if (controlChanged) {
+    // A rejected offer or cancelled pump op can acquire the assertion
+    // without changing control state. Reconcile that new hold as well.
+    if (controlChanged || (!wasAwake && awake)) {
         discardFailedBypass(); // Expiry or synchronous submission failure in this pass.
         controlChanged = false;
         bool sleepOkLog = false;
@@ -465,9 +492,7 @@ static bool serviceControl(uint64_t now, bool ready) {
             sp = control.sleepPlan();
             sleepOkLog = control.sleepHandedOver();
         }
-        const bool supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
-                                (control.recovering() && !control.syncingFloor()) ||
-                                control.isSleepHandover() || runtime.sleepHandover;
+        const bool supervised = needsSupervisionLocked();
         runtime.supervised = supervised;
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
         IOLockUnlock(runtime.lock);
@@ -476,6 +501,25 @@ static bool serviceControl(uint64_t now, bool ready) {
                   sp.reason, sp.iclMa, sp.allowCharge ? sp.fccMa : 500u, sp.allowCharge ? 1u : 0u);
         keepAwake(supervised);
         reportPolicy(decision);
+    }
+    // Both supervision publishers may still be finishing a pre-stop pass.
+    // Only this worker, after observing the stop, may complete shutdown.
+    if (req.pdStop) {
+        IOLockLock(runtime.lock);
+        if (runtime.shutdownPending && seenControls == runtime.controls) {
+            if (runtime.supervised || runtime.pumpBusy || control.dirty() || control.pumpUnresolved() ||
+                !mcaPump.sleepReady() || mcaPump.switching() || mcaPump.ownsVolt()) {
+                runtime.releasedAt = 0;
+            } else if (!runtime.verifyVbus || (c.linked && sm8750_contract_status_fresh(&c, now) &&
+                       !c.connector_event && !c.quarantined && !runtime.count && (!c.connected || !c.sink))) {
+                runtime.shutdownPending = false;
+                IOLockWakeup(runtime.lock, &runtime.supervised, false);
+            } else if (!runtime.releasedAt) {
+                runtime.releasedAt = uptimeMs();
+                session.contractRefresh = 0;
+            }
+        }
+        IOLockUnlock(runtime.lock);
     }
     return control.waiting() || (control.pumpUnresolved() && !control.isPumpOp());
 }
@@ -493,19 +537,31 @@ static void beginQuiesceLocked(bool stop) {
 // The worker alone does the I/O. A missed deadline does not release its
 // obligation. Sleep handover allows up to 3000 ms with SC8541 active (500 ms stop
 // guard + 5 V return + autonomous 5 V Buck writes) or 2500 ms for Buck-only.
-// Shutdown uses 2 s like PianoPower.
-static bool quiesceMca(bool stop) {
+// Driver removal keeps its 2 s budget. System shutdown or restart allows
+// the upstream 10 s for session teardown and a fresh voltage reading.
+enum class Quiesce { Sleep, Remove, Shutdown };
+static bool quiesceMca(Quiesce reason) {
+    const bool shutdown = reason == Quiesce::Shutdown;
+    const bool stop = reason != Quiesce::Sleep;
     if (!active()) return true;
     IOLockLock(runtime.lock);
     const bool cpLive = cpBootOn && (runtime.pumpBusy || runtime.supervised);
-    const unsigned budgetMs = stop ? 2000u : (cpLive ? 3000u : 2500u);
+    if (shutdown) {
+        chargeConfig.setPdStop(true);
+        runtime.shutdownPending = true;
+        runtime.verifyVbus = runtime.pumpBusy;
+        runtime.releasedAt = 0;
+    }
+    // yzddmr6 commit 34fcef158e, ErhaiPump kSleepWait5VMs.
+    const unsigned budgetMs = shutdown ? 10000u : stop ? 2000u : (cpLive ? 3000u : 2500u);
     uint64_t deadline;
     clock_interval_to_deadline(budgetMs, kMillisecondScale, &deadline);
     beginQuiesceLocked(stop);
     signal();
-    while (runtime.supervised)
+    while (runtime.supervised || runtime.shutdownPending)
         if (IOLockSleepDeadline(runtime.lock,&runtime.supervised,deadline,THREAD_UNINT) == THREAD_TIMED_OUT) break;
-    const bool done = !runtime.supervised;
+    const bool done = !runtime.supervised && !runtime.shutdownPending;
+    if (shutdown) runtime.shutdownPending = false;
     if (!done) {
         runtime.sleepHandover = false;
         runtime.sleepIclMa = runtime.sleepFccMa = 0;

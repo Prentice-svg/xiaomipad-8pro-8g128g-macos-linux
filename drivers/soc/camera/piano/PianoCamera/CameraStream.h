@@ -347,7 +347,7 @@ struct StreamResult {
   uint32_t readExposure = 0, readGain = 0;
   SensorResult sensor;
   // The pixel path (CameraPix.h): what it found and where its controls ended.
-  bool pix = false;
+  bool pix = false, pixAttempted = false;
   uint32_t csidFullVersion = 0, tfeFullVersion = 0, pixErrFirst = 0;
   unsigned pixSlots = 0, pixNoSlot = 0, pixUnarmed = 0, pixUpdates = 0;
   uint32_t pixRed = pix::kGainUnity, pixBlue = pix::kGainUnity, pixDigital = pix::kGainUnity;
@@ -365,6 +365,12 @@ struct StreamResult {
   uint16_t burstReg = 0;            // the register a failed run started at, or the one that read back otherwise
   uint8_t burstWrote = 0, burstRead = 0;
 };
+
+inline bool shouldFallBackToRaw(const StreamResult &result, uint64_t produced)
+{
+  // Both the shared CAMCC PLL and the pixel-only TFE PLL report step 303.
+  return result.pixAttempted && !result.ok && !produced;
+}
 
 // The pixel path's branches in their enable order: the full CSID's two, the TFE's six (pix::TfeFacts), then the other two TFEs'
 // CAMNOC branches (the reference enables all three; ours are not waited on).
@@ -971,7 +977,10 @@ class Stream {
         return fail(kStepL3Clocks, StreamFailure::branch, kL3Branches[i].name);
     }
     if (stopHere(kStepL3Clocks)) return false;
-    if (pixOn() && !pixClocksOn()) return false;
+    if (pixOn()) {
+      r_.pixAttempted = true;
+      if (!pixClocksOn()) return false;
+    }
 
     ops.step(kStepL3Versions, "CSID-lite0 and TFE-lite0 HW_VERSION");
     r_.csidVersion = ops.rd(kCsidLite0);
@@ -2036,6 +2045,7 @@ class Stream {
       put(cbcr, ops.rd(cbcr) & ~kCbcrEnable, kL3Branches[i].name);
       if (kL3Branches[i].halt && !poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) {
         ++r_.offWarnings;
+        ops.note("checkpoint step=340 branch stop timeout=%#llx", (unsigned long long)cbcr);
         if (branchOf(i) == kCcIfeLite) ifeLiteOff = false;
       }
       u_.branch[i] = false;
@@ -2077,6 +2087,11 @@ class Stream {
     for (bool b : u_.branch) r_.cleanOff = r_.cleanOff && !b;
     for (bool b : u_.rcg) r_.cleanOff = r_.cleanOff && !b;
     r_.cleanOff = r_.cleanOff && pixOff && !u_.pixWm && !u_.pixCsid;
+    if (!r_.cleanOff)
+      ops.note("checkpoint step=340 sensor=%u clean=0 power-clean=%u branches=%x rcgs=%x mm1=%u axi=%u unlock-failed=%u pll=%u route=%u dma=%u "
+               "stream=%u phy=%u wm=%u pix-off=%u pix-wm=%u pix-csid=%u", rear_ ? 1 : 2, s.result().cleanOff,
+               retainedMask(u_.branch), retainedMask(u_.rcg), u_.mm1, u_.hfAxi, u_.gccUnlockFailed, u_.pll, u_.route, u_.dma,
+               u_.streaming, u_.phy, u_.wm, pixOff, u_.pixWm, u_.pixCsid);
     ops.note("checkpoint step=340 sensor=%u route-released=%u dma-returned=%u clean=%u hf-axi=%08x", rear_ ? 1 : 2,
              !u_.route, r_.bufferFreed, r_.cleanOff, ops.rd(kGcc + kGccCameraHfAxi));
   }
@@ -2178,6 +2193,7 @@ class Stream {
       put(cbcr, ops.rd(cbcr) & ~kCbcrEnable, "pix branch: off");
       if (i < kPixBranchOwn && !poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) {
         ++r_.offWarnings;
+        ops.note("checkpoint step=340 pix branch stop timeout=%#llx", (unsigned long long)cbcr);
         if (i == 2) mainOff = false;
       }
       u_.pixBranch[i] = false;

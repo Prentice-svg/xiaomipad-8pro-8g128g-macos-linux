@@ -70,6 +70,8 @@ struct Runtime {
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
+    bool shutdownPending, verifyVbus;
+    uint64_t releasedAt;
     bool sleepHandover, sleepAllowCharge, wakeReset;
     bool sleepAttachedBefore;
     uint32_t sleepIclMa, sleepFccMa, sleepEvent, sleepCancelEvent;
@@ -83,6 +85,7 @@ static McaMode mode;
 static bool cpBootOn;
 static McaPump mcaPump;
 static McaReadings lastMcaReadings;
+static McaThermalHistory thermalHistory;
 static bool hasLastMcaReadings;
 static uint32_t lastMcaReadingsGeneration, lastMcaReadingsEvent;
 static uint64_t lastMcaReadingsAt;
@@ -223,22 +226,6 @@ static ChargeRequestSnapshot readChargeRequest() {
     const ChargeRequestSnapshot snap = chargeConfig.snapshot();
     IOLockUnlock(lock);
     return snap;
-}
-static void setPdStopFlag(bool stop) {
-    IOLock *lock = loadRuntimeLock();
-    if (!lock) {
-        chargeConfig.setPdStop(stop);
-        return;
-    }
-    IOLockLock(lock);
-    if (chargeConfig.setPdStop(stop)) {
-#if PIANO_POWER_USE_BQ27Z561
-        ++runtime.events;
-        ++runtime.controls;
-#endif
-        signal();
-    }
-    IOLockUnlock(lock);
 }
 static bool setSmcChargeLimit(unsigned percent, uint8_t flags) {
     if (!sm8750power::validSmcChargeLimit(percent)) return false;
@@ -441,6 +428,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
                          const ChargeRequestSnapshot *reqPtr = nullptr) {
     if (mode == McaMode::Off) return;
     const ChargeRequestSnapshot reqSnap = reqPtr ? *reqPtr : readChargeRequest();
+    if (m && hasLastMcaReadings) thermalHistory.review(uptimeMs(), result);
     if (!m) policy.clearReport();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
@@ -511,6 +499,17 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             OSString *s = OSString::withCString(value);
             if (s) { d->setObject(key,s); s->release(); }
         };
+        auto history = [&](const char *key, const McaThermalHistory::Source &s) {
+            if (!s.sampled) return;
+            char line[192];
+            snprintf(line, sizeof(line), "pd=%u entries=%u exits=%u durationMs=%llu peakValid=%u "
+                     "peakDeciC=%d enable=%u status=%u", unsigned(s.pd), s.entries, s.exits,
+                     (unsigned long long)s.duration(uptimeMs()), unsigned(s.havePeak), s.peakDeciC,
+                     s.enable, s.status);
+            text(key, line);
+        };
+        history("ThermalBypass", thermalHistory.current);
+        history("PreviousThermalBypass", thermalHistory.previous);
         text("Mode",active() ? "active" : "observe");
         if (active()) {
             text("State",control.state());
@@ -819,6 +818,7 @@ static void dispatch(const Frame &f, uint64_t now) {
 #endif
         int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
 #if PIANO_POWER_USE_BQ27Z561
+        if (prior != c.seq) thermalHistory.observe(now, c);
         mcaPump.observeSource(c);
         if (prior != c.seq) sourceTrace(now,true);
         if (change < 0 || c.notify_pending) busInput.cancel(c);
@@ -954,15 +954,17 @@ static void telemetry(uint64_t clock) {
 
 #endif
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR || PIANO_POWER_USE_BQ27Z561
-/* Hold the system awake while the AP supervises a charge: asleep, nothing
- * ends it at full or follows the temperature regions. A CPU assertion makes
- * IOPMrootDomain cancel any sleep transition (checkSystemCanSleep:
- * kPMCPUAssertion), lid sleep included, and stay in dark wake instead. A
- * computer port, a full or held battery do not need it. */
+/* Legacy charging excludes computer ports. MCA can supervise even a 500 mA
+ * port. CPU alone vetoes suspend after IOPMrootDomain can already enter
+ * DarkWake (0xf -> 0x9) on idle, stranding the panel off. Clamp system idle
+ * too, leaving display sleep and demand/lid requests intact. Drop both
+ * together once detach cleanup or charge supervision completes. */
 static void keepAwake(bool want) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root || want == (awake != 0)) return;
-    if (want) awake = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+    if (want) awake = root->createPMAssertion(kIOPMDriverAssertionCPUBit |
+                                              kIOPMDriverAssertionPreventSystemIdleSleepBit,
+                                              kIOPMDriverAssertionLevelOn,
                                               runtime.service, "org.piano.driver.PianoPower.charging");
     else { root->releasePMAssertion(awake); awake = 0; }
 }
@@ -1149,6 +1151,9 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     const bool attemptedReview = busInput.inReview();
     uint64_t issued;
     bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m, &issued);
+    if (complete && runtime.shutdownPending && !sample.notify_pending && !sample.connector_event &&
+        !sample.quarantined && sm8750_contract_status_fresh(&sample, now))
+        shutdownVoltageLocked(issued, m.uv);
     const uint32_t lost = runtime.dropped;
     IOLockUnlock(runtime.lock);
     const bool allowed = reviewing();
@@ -1170,6 +1175,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     if (stable && sample.linked && sample.status_valid && sample.connected && sample.sink &&
         !sample.notify_pending && !sample.connector_event && !sample.quarantined &&
         sm8750_contract_status_fresh(&sample, now)) {
+        thermalHistory.sample(now, sample, m, health);
         lastMcaReadings = m;
         hasLastMcaReadings = true;
         lastMcaReadingsGeneration = sample.generation;
@@ -1368,12 +1374,11 @@ static bool pollDirectGauges(uint64_t now) {
         // Preserve an OTG indication before considering any 5 V handback.
         inspectGuardLocked(pendingGuard, runtime.count);
         runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
-        const bool pendingSleep = runtime.sleepHandover;
-        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
-                             control.isSleepHandover() || pendingSleep;
+        const bool supervised = needsSupervisionLocked();
+        runtime.supervised = supervised;
         if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() || pendingSleep);
+        keepAwake(supervised);
         publishPumpDiag();
     }
     if (!valid) {
@@ -1760,16 +1765,9 @@ static void worker(void *, wait_result_t) {
         IOLockLock(lock);
         bool notifyUsbc = false;
         if (portEvents && runtime.epoch == session.epoch) {
-            const bool transientNotify = session.contract.notify_pending && !session.contract.connector_event &&
-                                         session.contract.linked && session.contract.initialized && !session.contract.quarantined &&
-                                         ready && observation.valid && observation.generation == observationGeneration &&
-                                         observationPD == session.pd && now >= session.contract.notify_ms &&
-                                         now - session.contract.notify_ms < 1000 && now <= observation.expires_ms;
-            if (!transientNotify) {
-                observation = sm8750_usbc_observe(&session.contract, true, ready, now);
-                observation.generation = observationGeneration;
-                observationPD = session.pd;
-            }
+            observation = sm8750_usbc_observe(&session.contract, true, ready, now);
+            observation.generation = observationGeneration;
+            observationPD = session.pd;
             sm8750usbc::UsbcWakeKey key = {
                 observation.ready != 0,
                 observation.valid != 0,
@@ -1792,13 +1790,8 @@ static void worker(void *, wait_result_t) {
         if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
             const bool sleepWantLoop = runtime.sleepHandover;
             uint64_t deadline;
-            const bool unpluggedIdle = ready && session.contract.stage == Sm8750ContractIdle &&
-                                       !session.model.online && !session.pd &&
-                                       !control.dirty() && !mcaPump.active() && !sleepWantLoop;
-            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : unpluggedIdle ? 5000 : 1000;
+            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
 #if PIANO_POWER_USE_BQ27Z561
-            if (unpluggedIdle && directGaugeRefresh > now && directGaugeRefresh - now < delay)
-                delay = unsigned(directGaugeRefresh - now);
             // Local supervision bound: reuse the worker's 250 ms cadence
             // to check health and both thermistors four times per second.
             // This does not run the pump or extend a 1 s write permit.
@@ -1830,10 +1823,10 @@ static void worker(void *, wait_result_t) {
                 // command timestamps by the suspended interval so neither UCSI nor
                 // battery queries falsely time out or quarantine across sleep.
                 uint64_t slept = wokeAt - sleepStart;
-                woke = slept > 0;
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
                 session.model.wake();
+                woke = true;
                 Sm8750ChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;
@@ -1865,7 +1858,7 @@ static void worker(void *, wait_result_t) {
         if (dropped) number("DroppedMessages", dropped);
     }
 }
-// Default 2000 ms matches quiesceMca(true)'s shutdown budget in McaWorker.inc.
+// Default 2000 ms matches the driver removal budget in McaWorker.inc.
 static bool waitForWorkerExitLocked(IOLock *lock, unsigned timeoutMs = 2000) {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
@@ -1894,6 +1887,8 @@ static bool start(IOService *service) {
     runtime.ticket = {};
     runtime.events = runtime.controls = runtime.permitEpoch = runtime.permitPd = runtime.unsentRaise = 0;
     runtime.joined = runtime.running = runtime.supervised = runtime.pumpBusy = false;
+    runtime.shutdownPending = runtime.verifyVbus = false;
+    runtime.releasedAt = 0;
     runtime.sleepHandover = runtime.sleepAllowCharge = runtime.wakeReset = false;
     runtime.sleepAttachedBefore = false;
     runtime.sleepIclMa = runtime.sleepFccMa = runtime.sleepCancelEvent = 0;
@@ -2034,7 +2029,7 @@ static void stopRuntime() {
     IOLockUnlock(lock);
 #if PIANO_POWER_USE_BQ27Z561
     if (plan.runQuiesce) {
-        quiesceMca(true);
+        quiesceMca(Quiesce::Remove);
         if (active()) {
             IOLockLock(lock);
             const bool joined = runtime.joined;
@@ -2088,7 +2083,7 @@ public:
 #if PIANO_POWER_USE_BQ27Z561
     IOReturn setPowerState(unsigned long state, IOService *) override {
         if (pianopower::active()) {
-            if (state == sm8750power::kOff && !pianopower::quiesceMca(false))
+            if (state == sm8750power::kOff && !pianopower::quiesceMca(pianopower::Quiesce::Sleep))
                 sm8750power::cancelSystemSleep("PianoPower","input limit restoration unconfirmed");
             if (state == sm8750power::kOn) {
                 IOLock *lock = pianopower::loadRuntimeLock();
@@ -2097,9 +2092,8 @@ public:
                     IOLockLock(lock);
                     if (r.lifecycle.acceptsRequests()) {
                         r.sleepHandover = false;
-                        r.sleepAttachedBefore = false;
                         r.wakeReset = true;
-                        r.sleepIclMa = r.sleepFccMa = r.sleepCancelEvent = 0;
+                        r.sleepIclMa = r.sleepFccMa = 0;
                         ++r.events;
                         ++r.controls;
                         if (!r.running) r.resumeAt = pianopower::uptimeMs();
@@ -2113,8 +2107,7 @@ public:
         return sm8750power::kAckNow;
     }
     void systemWillShutdown(IOOptionBits specifier) override {
-        pianopower::setPdStopFlag(true);
-        pianopower::quiesceMca(true);
+        pianopower::quiesceMca(pianopower::Quiesce::Shutdown);
         IOService::systemWillShutdown(specifier);
     }
 #endif

@@ -3,7 +3,7 @@
 // commands Metal lets run at once: a render pass, a dispatch, a copy, or the dispatches of a concurrent encoder up to a barrier. The
 // barrier in front of a scope makes it wait for exactly the earlier accesses its own conflict with. Within an encoder that holds for all
 // memory; from one encoder to the next only for tracked memory, and fences order the rest. Memory is what a resource is known by;
-// tests/metal/hazards.cpp has one of its own.
+// tests/hazards.cpp has one of its own.
 #pragma once
 #include <algorithm>
 #include <atomic>

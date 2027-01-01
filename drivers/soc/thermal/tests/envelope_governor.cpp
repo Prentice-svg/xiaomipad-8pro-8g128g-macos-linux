@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "../../../board/piano/keyboard/HidDescriptors.h"
+#include "../../../board/piano/touch/MtHid.h"
+#include "../../../board/piano/touch/TouchScreenHid.h"
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 
@@ -70,8 +73,8 @@ void sampleCluster(Zones &z, unsigned cluster, int milliC, uint64_t ms)
 void testBootAndSoftCeilings()
 {
     using namespace governor;
-    CHECK(kBootCapSec == 45 && bootSeconds(-1) == 45 && bootSeconds(INT32_MAX) == 120);
-    CHECK(parseBootSeconds([](const char *, void *, int) { return false; }) == 45);
+    CHECK(kBootCapSec == 90 && bootSeconds(-1) == 90 && bootSeconds(INT32_MAX) == 180);
+    CHECK(parseBootSeconds([](const char *, void *, int) { return false; }) == 90);
     // Model bootargs.c getval's G suffix and argnumcpy's width-dependent store.
     auto parsed = [](int64_t value) {
         return parseBootSeconds([value](const char *name, void *out, int size) {
@@ -86,11 +89,12 @@ void testBootAndSoftCeilings()
             return true;
         });
     };
-    CHECK(parsed(4294967296LL) == 120 && parsed(4294967297LL) == 120);
-    CHECK(parsed(4LL * 1024 * 1024 * 1024) == 120); // 4G
-    CHECK(parsed(-4294967296LL) == 45 && parsed(-1) == 45);
-    CHECK(parsed(0) == 0 && parsed(45) == 45 && parsed(119) == 119);
-    CHECK(parsed(120) == 120 && parsed(121) == 120);
+    CHECK(parsed(4294967296LL) == 180 && parsed(4294967297LL) == 180);
+    CHECK(parsed(4LL * 1024 * 1024 * 1024) == 180); // 4G
+    CHECK(parsed(-4294967296LL) == 90 && parsed(-1) == 90);
+    CHECK(parsed(INT64_MIN) == 90 && parsed(INT64_MAX) == 180);
+    CHECK(parsed(0) == 0 && parsed(90) == 90 && parsed(179) == 179);
+    CHECK(parsed(180) == 180 && parsed(181) == 180);
     CHECK(!bootCapActive(0, 0) && bootCapActive(999, 1) && !bootCapActive(1000, 1));
     for (unsigned d : {0u, 1u}) {
         const auto dom = makeDomain(d ? kPrimeOpps : kPerfOpps);
@@ -114,14 +118,15 @@ void testBootAndSoftCeilings()
             return dom.levels[reg].khz;
         };
         CHECK(poll(10000) == knee && ds.lastUpdate == 10000);
-        z.sample(z.tsens[d][1], 95000, 10000);
-        CHECK(z.cdev[d].state == 1 && poll(10000) == knee);
-        z.sample(z.tsens[d][1], 102000, 10250);
-        CHECK(z.cdev[d].state == 2 && poll(10250) == knee && z.stage() == Stage::Fair);
-        z.sample(z.tsens[d][1], 81900, 10500);
-        CHECK(!z.cdev[d].state && poll(10500) == knee);
-        CHECK(poll(44999) == knee && poll(45000) == max && poll(45001) == max);
-        CHECK(poll(45002, 60) == knee && poll(45003, 0) == max);
+        sampleCluster(z, d, 95000, 10000);
+        CHECK(z.cdev[d].state == bound && poll(10000) == knee && z.stage() == Stage::Fair);
+        for (unsigned i = 1; i <= bound; ++i) sampleCluster(z, d, 81900, 10000 + 250 * i);
+        for (uint64_t ms : {60000, 85000}) {
+            CHECK(poll(ms, 45) == max);
+            CHECK(poll(ms) == knee && z.stage() == Stage::Nominal);
+        }
+        CHECK(poll(89999) == knee && poll(90000) == max && poll(90001) == max);
+        CHECK(poll(90002, 180) == knee && poll(90003, 0) == max);
         CHECK(effectiveCapKhz(1785600, true, knee) == 1785600);
         CHECK(effectiveCapKhz(3072000, false, knee) == knee);
         CHECK(effectiveCapKhz(0, true, knee) == 2400000);
@@ -129,22 +134,35 @@ void testBootAndSoftCeilings()
         CHECK(cpuCeiling(dom, 1, 15, dom.levels[3].khz, knee, 15, false) == 3);
         CHECK(cpuCeiling(dom, 2, 15, 0, knee, 1, false) == 1);
 
-        uint64_t ms = 50000;
-        sampleCluster(z, d, 90000, ms);
-        CHECK(z.cdev[d].state == 1);
-        sampleCluster(z, d, 92000, ms + 249);
-        CHECK(z.cdev[d].state == 1);
-        for (unsigned i = 0; i <= 10; ++i) {
-            ms += 250;
-            sampleCluster(z, d, 92000 + int(i) * 1000, ms);
-            CHECK(z.cdev[d].state == (i + 2 < bound ? i + 2 : bound));
-            CHECK(z.cdev[1 - d].state == 0 && z.stage() == Stage::Fair);
-            CHECK(poll(ms) >= knee);
+        uint64_t ms = 90250;
+        Zone &sensor = z.tsens[d][1];
+        CHECK(z.sample(sensor, 95000, ms));
+        CHECK(z.cdev[d].state == bound && poll(ms) == knee && z.stage() == Stage::Fair);
+        CHECK(cpuSpeedLimitPercent(knee, max) == (d ? 56u : 68u));
+        for (unsigned state = bound; state > 0; --state) {
+            CHECK(z.sample(sensor, 81900, ms += 250));
+            CHECK(!sensor.passiveState[1].reached && z.cdev[d].state == state - 1);
+            CHECK(poll(ms) == dom.levels[16 - state].khz);
+            CHECK(!z.sample(sensor, 81900, ms + 249));
         }
-        CHECK(poll(ms) == knee && cpuSpeedLimitPercent(knee, max) == (d ? 56u : 68u));
+        CHECK(z.stage() == Stage::Nominal && poll(ms) == max);
+
+        sampleCluster(z, d, 90000, ms += 250);
+        CHECK(z.cdev[d].state == 1);
+        sampleCluster(z, d, 91000, ms += 250);
+        CHECK(z.cdev[d].state == 2 && poll(ms) == dom.levels[13].khz);
+        sampleCluster(z, d, 93900, ms += 250);
+        CHECK(z.cdev[d].state == 3);
+        sampleCluster(z, d, 94000, ms + 249);
+        CHECK(z.cdev[d].state == bound && poll(ms + 249) == knee);
+        for (int t : {94000, 103900, 117900, 95000}) {
+            sampleCluster(z, d, t, ms += 250);
+            CHECK(z.cdev[d].state == bound && poll(ms) == knee);
+            CHECK(z.cdev[1 - d].state == 0 && z.stage() == Stage::Fair);
+        }
         sampleCluster(z, d, 82000, ms += 250);
-        CHECK(z.cdev[d].state == bound - 1);
-        sampleCluster(z, d, 81900, ++ms);
+        CHECK(sensor.passiveState[1].reached && z.cdev[d].state == bound - 1);
+        for (unsigned i = 1; i < bound; ++i) sampleCluster(z, d, 81900, ms += 250);
         CHECK(!z.cdev[d].state && z.stage() == Stage::Nominal && poll(ms) == max);
 
         // A hard trip can exhaust all levels without reaching the 120 C hot trip.
@@ -152,6 +170,42 @@ void testBootAndSoftCeilings()
         CHECK(z.cdev[d].state == 15 && z.stage() == Stage::Serious && poll(ms) == dom.levels[0].khz);
         CHECK(piano::criticalMilliC == 125000 && cpuCeiling(dom, 2, 15, 0, knee, 15, true) == 0);
     }
+}
+
+void testFastCrossingAndSleep()
+{
+    for (int hot : {94000, 104700, 118000, 125000}) {
+        Zones z = boardZones();
+        Zone &s = z.tsens[1][1];
+        CHECK(z.sample(s, 91000, 0) && z.cdev[1].state == 1);
+        CHECK(z.sample(s, hot, 1) && z.cdev[1].state == 9);
+        CHECK(s.passiveState[0].reached == (hot >= 118000));
+        CHECK(z.stage() == (hot >= 120000 ? Stage::Serious : Stage::Fair));
+        CHECK(!z.sample(s, hot, 100) && !z.sample(s, hot, 200));
+        CHECK(z.sample(s, hot, 300) && z.cdev[1].state == 9);
+    }
+
+    governor::Tracker tr;
+    tr.base = 1;
+    tr.halfLife = 32000;
+    governor::ThreadLoad worker{};
+    const auto demand = [&](uint64_t t) {
+        return tr.domainDemandKhz(1ULL << 6, t, 1017600, 4320000, 0, 1);
+    };
+    tr.contextSwitch(6, 1000, nullptr, &worker, 1017600, 4320000);
+    CHECK(demand(1000) == 636000);
+    tr.contextSwitch(6, 1100, &worker, nullptr, 2745600, 4320000);
+    CHECK(demand(1001100) == 0);
+    tr.contextSwitch(6, 1001100, nullptr, &worker, 1017600, 4320000);
+    // The old 50% FI seed survived one second asleep and rounded to Prime #8.
+    CHECK(demand(1001100) == 0 && !worker.fiEst);
+    const auto prime = makeDomain(kPrimeOpps);
+    CHECK(scmi::slowestAtLeast(prime, 2700000) == 8 && scmi::slowestAtLeast(prime, demand(1001100)) == 0);
+    CHECK(demand(1011100) == 4320000);
+    tr.contextSwitch(6, 1011100, &worker, nullptr, 4320000, 4320000);
+    const auto est = worker.fiEst;
+    tr.contextSwitch(7, 1043100, nullptr, &worker, 1017600, 4320000, false, 32001);
+    CHECK(est && worker.fiEst == est);
 }
 
 void testSparseSoftLevels()
@@ -193,9 +247,10 @@ void testCpuStepsAtPassiveTrip()
     uint64_t ms = 0;
     for (; ms < 1000; ms += 100) z.sample(zone, 89000, ms);
     CHECK(z.cdev[kCpu0].state == 0);
-    // Crossing 118 C is the sensor's threshold interrupt: one step at once.
+    // The soft knee and first hardware step are independent on a direct jump.
     int t = 118000;
-    CHECK(z.sample(zone, t, ms) && z.cdev[kCpu0].state == 1);
+    CHECK(z.sample(zone, t, ms) && z.cdev[kCpu0].state == 5);
+    CHECK(zone.instances[0][0].target == 1);
     // Still rising: a step at every 250 ms of passive polling (sampled by the 100 ms poll), none in between.
     const uint64_t start = ms;
     unsigned steps = 1;
@@ -203,26 +258,27 @@ void testCpuStepsAtPassiveTrip()
         t += 50;
         const bool evaluated = z.sample(zone, t, ms);
         if (evaluated) ++steps;
-        CHECK(z.cdev[kCpu0].state == steps);
+        CHECK(z.cdev[kCpu0].state == steps + 4);
     }
     CHECK(steps == 1 + 8);   // 2 s of polling at 250 ms
+    steps += 4;   // Initial knee at state 5 instead of state 1.
     CHECK(z.cdev[kCpu1].state == 0 && z.cdev[kGpu].state == 0);
     CHECK(z.stage() == Stage::Fair);
     // A steady temperature above the trip holds the state.
     for (unsigned i = 0; i < 50; ++i, ms += 100) z.sample(zone, t, ms);
     CHECK(z.cdev[kCpu0].state == steps);
-    // Cooling inside the hysteresis band (110-118 C): a step back up at every poll, never past the first state.
+    // Cooling inside the hysteresis band (110-118 C): step back up to the soft ceiling.
     unsigned prev = steps;
     for (t = 117000; t >= 110500; t -= 100, ms += 100) {
         z.sample(zone, t, ms);
-        CHECK(z.cdev[kCpu0].state <= prev && prev - z.cdev[kCpu0].state <= 1 && z.cdev[kCpu0].state >= 1);
+        CHECK(z.cdev[kCpu0].state <= prev && prev - z.cdev[kCpu0].state <= 1 && z.cdev[kCpu0].state >= 5);
         prev = z.cdev[kCpu0].state;
     }
-    CHECK(prev == 1);
+    CHECK(prev == 5);
     // Below 110 C only the independent soft trip remains.
     z.sample(zone, 109900, ms);
-    CHECK(!zone.passiveState[0].reached && z.cdev[kCpu0].state == 1 && z.stage() == Stage::Fair);
-    // Within the hardware band again, only the bounded vote can grow.
+    CHECK(!zone.passiveState[0].reached && z.cdev[kCpu0].state == 5 && z.stage() == Stage::Fair);
+    // Within the hardware band again, the bounded vote stays at the knee.
     for (unsigned i = 0; i < 50; ++i, ms += 100) z.sample(zone, 115000 + int(i), ms);
     CHECK(!zone.passiveState[0].reached && z.cdev[kCpu0].state == 5);
 }
@@ -234,13 +290,13 @@ void testCpuZonesShareTheCluster()
     z.sample(z.tsens[1][1], 119000, ms);
     z.sample(z.tsens[1][2], 118000, ms);
     // Each zone steps from the cluster's current state (step_wise reads the cooling device's state).
-    CHECK(z.cdev[kCpu1].state == 2);
+    CHECK(z.cdev[kCpu1].state == 10);
     ms += 300;
     z.sample(z.tsens[1][1], 119500, ms);
-    CHECK(z.cdev[kCpu1].state == 3);
+    CHECK(z.cdev[kCpu1].state == 11);
     // One zone leaves its trip; the cluster keeps the deepest state another zone holds.
-    z.sample(z.tsens[1][2], 109000, ms);
-    CHECK(z.cdev[kCpu1].state == 3);
+    z.sample(z.tsens[1][2], 81000, ms);
+    CHECK(z.cdev[kCpu1].state == 11);
     // The slowest level with a passive trip still reached is the end of the hardware's steps.
     for (unsigned i = 0; i < 100; ++i) {
         ms += 300;
@@ -278,7 +334,7 @@ void testGpuStepsAtPassiveTrip()
     CHECK(z.cdev[kGpu].state == 0 && z.stage() == Stage::Nominal);
     // CPU soft trimming cannot change the GPU state.
     sampleCluster(z, 0, 110000, ms);
-    CHECK(z.cdev[kCpu0].state == 1 && z.cdev[kGpu].state == 0);
+    CHECK(z.cdev[kCpu0].state == 5 && z.cdev[kGpu].state == 0);
 }
 
 void testGpuLevels()
@@ -434,11 +490,11 @@ void testMissingReadings()
     Zones z = boardZones();
     CHECK(z.stage() == Stage::Nominal && !z.tsens[0][1].seen);
     z.sample(z.tsens[0][1], 119000, 0);
-    CHECK(z.cdev[kCpu0].state == 1);
+    CHECK(z.cdev[kCpu0].state == 5);
     for (uint64_t ms = 100; ms < 10000; ms += 100) z.sample(z.tsens[0][2], 60000, ms);
-    CHECK(z.cdev[kCpu0].state == 1 && z.tsens[0][1].passiveState[0].reached);
+    CHECK(z.cdev[kCpu0].state == 5 && z.tsens[0][1].passiveState[0].reached);
     z.sample(z.tsens[0][1], 119500, 10000);
-    CHECK(z.cdev[kCpu0].state == 2);
+    CHECK(z.cdev[kCpu0].state == 6);
 }
 
 void testGpuVoteFailures()
@@ -607,10 +663,12 @@ void testUninterruptedQuantumRise()
     const auto rise = [&](unsigned level) {
         return policy.commitFast(channel, domain, level, clock, governor::FastRequest::RiseOnly);
     };
-    CHECK(requested == 1u);
+    CHECK(requested == 15u);
+    policy.maxLevel = 1;
     CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
     CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
     now += policy.rateLimitAbs - 1;
+    policy.maxLevel = 15;
     CHECK(rise(2) < 0);
 
     // The preceding candidate is stale by the time this writer owns the shared domain.
@@ -619,7 +677,7 @@ void testUninterruptedQuantumRise()
     now += policy.rateLimitAbs - 1;
     CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
     ++now;
-    CHECK(rise(requested) < 0);
+    CHECK(rise(1) < 0);
     policy.maxLevel = 2;
     CHECK(rise(4) < 0);
 
@@ -809,6 +867,7 @@ void testMemorySteps()
 int main()
 {
     testBootAndSoftCeilings();
+    testFastCrossingAndSleep();
     testSparseSoftLevels();
     testCpuFullSpeedBelowPassiveTrip();
     testCpuStepsAtPassiveTrip();
@@ -830,6 +889,9 @@ int main()
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
+    registered_callbacks::testFilteredSwitches();
+    registered_callbacks::testCappedSaturatedWake();
+    registered_callbacks::testInputBoostWrap();
     registered_callbacks::testInputBoost();
     registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
     testDelayedSecondDomainWrite();

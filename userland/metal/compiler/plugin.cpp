@@ -36,7 +36,7 @@ EXPORT int MTLCompilerBuildRequestWithSerializedBitcode(void *opaque, const void
     *binary = *statistics = *compileTime = nullptr;
     *binarySize = *statisticsSize = *compileTimeSize = 0;
     shader::CompileKey key{};
-    if (keySize) memcpy(&key, keyBytes, std::min(keySize, sizeof key));
+    memcpy(&key, keyBytes, std::min(keySize, sizeof key));
     std::string name;
     // Also into the system's log, as many applications keep the error to themselves.
     auto refuse = [&](std::string why) {

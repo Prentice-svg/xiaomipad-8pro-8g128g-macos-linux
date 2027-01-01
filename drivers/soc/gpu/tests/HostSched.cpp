@@ -304,3 +304,16 @@ bool HostLastExact(void)
     std::lock_guard<std::mutex> g(lock());
     return gLastExact;
 }
+
+
+unsigned HostWaiting(void *event)
+{
+    std::lock_guard<std::mutex> g(lock());
+    unsigned n=0;
+    for(Waiter *w:waiters())if(w->waiting && w->event==event)++n;
+    return n;
+}
+
+static bool gMemoryShort=false;
+void HostMemoryShort(bool on) {gMemoryShort=on;}
+bool GpuMemoryShort(void) {return gMemoryShort;}

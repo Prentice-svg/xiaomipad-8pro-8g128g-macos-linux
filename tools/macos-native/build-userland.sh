@@ -67,6 +67,14 @@ SDK="$SDK" CC="$CC" LD="$LD" SIGNER="$RCODESIGN" \
 SDK="$SDK" CC="$CC" LD="$LD" SIGNER="$RCODESIGN" \
   python3 "$ROOT_DIR/userland/osk/build.py" "$OUT_DIR/utilities"
 
+if [[ "${1:-}" == "--all" ]]; then
+  echo "Building optional M4 userland kits (wallpaper-sync, piano-unlock) ..."
+  "$CC" -arch arm64e -isysroot "$SDK" -O2 -fobjc-arc -framework Foundation -framework AppKit \
+    "$ROOT_DIR/userland/wallpaper/piano-wallpaper-sync.m" -o "$OUT_DIR/piano-wallpaper-sync"
+  "$RCODESIGN" sign --config-file /dev/null "$OUT_DIR/piano-wallpaper-sync"
+  verify_4k_sig "$OUT_DIR/piano-wallpaper-sync"
+fi
+
 T1=$(python3 -c 'import time; print(time.time())')
 verify_4k_sig "$OUT_DIR/utilities/install/Applications/PianoStatus.app/Contents/MacOS/PianoStatus"
 verify_4k_sig "$OUT_DIR/utilities/install/usr/local/libexec/piano-osk"
